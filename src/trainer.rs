@@ -2,10 +2,12 @@ use candle_core::Device;
 use candle_core::backprop::GradStore;
 use candle_core::{Result, Tensor, DType};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap};
+use crate::config::LrSchedule;
+use crate::logger::MainLog;
 use crate::nn::{ValueNet, PolicyNet};
 use crate::rollout_buffer::RolloutBuffer;
-use crate::config::{DeviceChoice, Config, PpoConfig}; 
-use crate::env::{Env};
+use crate::config::{Config, DeviceChoice, PpoConfig}; 
+use crate::env::EnvHandler;
 use rand::{seq::SliceRandom, SeedableRng, rngs::StdRng};
 
 pub struct Trainer {
@@ -18,24 +20,30 @@ pub struct Trainer {
     device: Device,
     update_steps: usize,
     random_generator: StdRng,
+    actor_lr_current: f64,
+    last_kl_divergence_mean: f32,
 }
 
 pub struct UpdateStats {
     pub value_loss: f32,
     pub policy_loss: f32,
     pub policy_entropy: f32,
+    pub gate_entropy: f32,
     pub policy_grad_norm: f32,
     pub value_grad_norm: f32,
     pub policy_grad_clip_fraction: f32,
     pub value_grad_clip_fraction: f32,
     pub actor_lr_current: f64,
-    pub critic_lr_current: f64
+    pub critic_lr_current: f64,
+    pub kl_divergence_mean: f32,
+    pub kl_div_clip_frac_mean: f32,
 }
 struct LossStats {
     combined_loss: Tensor,
     value_loss: f32,
     policy_loss: f32,
-    policy_entropy: f32,
+    entropy_cont: f32,
+    gate_entropy: f32,
 }
 
 impl Trainer {
@@ -52,6 +60,7 @@ impl Trainer {
         let mut value_optimizer = AdamW::new(value_map.all_vars(), val_optimizer_params)?;
         let mut policy_optimizer = AdamW::new(policy_map.all_vars(), pol_optimizer_params)?;  
         let update_steps = config.ppo.total_timesteps / config.ppo.rollout_steps;
+        let actor_lr_current = config.ppo.actor_learning_rate;
         value_optimizer.set_learning_rate(critic_lr);
         policy_optimizer.set_learning_rate(actor_lr);
 
@@ -71,6 +80,8 @@ impl Trainer {
             device,
             update_steps,
             random_generator,
+            actor_lr_current,
+            last_kl_divergence_mean: config.ppo.target_kl,
         })
     }
 
@@ -78,62 +89,74 @@ impl Trainer {
         self.device.clone()
     }
 
-    pub fn collect_rollouts(&self, rollout_buffer: &mut RolloutBuffer, env: &mut impl Env, num_steps: usize) -> anyhow::Result<()>{
-        rollout_buffer.collect(env, &self.policy_net, &self.value_net, num_steps)?;
+    pub fn collect_rollouts(&self, rollout_buffer: &mut RolloutBuffer, env: &mut EnvHandler, num_steps: usize, log: &mut MainLog) -> anyhow::Result<()>{
+        rollout_buffer.collect(env, &self.policy_net, &self.value_net, num_steps, log)?;
         Ok(())
     }
 
-    pub fn update_step(&mut self, update_count: usize, rollout_buffers: &RolloutBuffer, ppo_config: &PpoConfig) -> anyhow::Result<UpdateStats> {
+    pub fn update_step(&mut self, update_count: usize, rollout_buffers: &RolloutBuffer,config: &Config) -> anyhow::Result<UpdateStats> {
         let mut minibatch_counter = 0_usize;
         let mut policy_loss_total = 0.0_f32;
         let mut value_loss_total = 0.0_f32;
-        let mut entropy_total = 0.0_f32;
+        let mut entropy_cont_total = 0.0_f32;
+        let mut entropy_gate_total = 0.0_f32;
         let mut value_total_grad_norm = 0.0_f32;
         let mut policy_total_grad_norm = 0.0_f32;
         let mut policy_num_grad_clips = 0_usize;
         let mut value_num_grad_clips = 0_usize;
+        let mut kl_divergence = 0.0_f32;
+        let mut kl_divergence_clip_frac = 0.0_f32;
         let rollout_tensors = rollout_buffers.to_tensors()?;
         let tensor_length: usize = rollout_tensors.obs.dim(0)?;
         let mut indices: Vec<u32> = (0..tensor_length as u32).collect();
         let run_fraction =  (1.0_f64 / self.update_steps as f64) * (self.update_steps - update_count) as f64;
-        let mut actor_lr_current = ppo_config.actor_learning_rate * run_fraction;
-        let mut critic_lr_current = ppo_config.critic_learning_rate * run_fraction;
-        if let Some(lr_min_clamp) = ppo_config.lr_min_ratio {
-            actor_lr_current = actor_lr_current.clamp(ppo_config.actor_learning_rate * lr_min_clamp, ppo_config.actor_learning_rate);
-            critic_lr_current = critic_lr_current.clamp(ppo_config.critic_learning_rate * lr_min_clamp, ppo_config.critic_learning_rate); 
+        self.actor_lr_current = match config.ppo.lr_schedule  {
+                LrSchedule::Linear => config.ppo.actor_learning_rate * run_fraction,
+                LrSchedule::KlAdaptive => adaptive_lr(self.actor_lr_current, self.last_kl_divergence_mean, config.ppo.target_kl),
+            };
+        let mut critic_lr_current = config.ppo.critic_learning_rate * run_fraction;
+        if let Some(lr_min_clamp) = config.ppo.lr_min_ratio {
+            if config.ppo.lr_schedule == LrSchedule::Linear{
+            self.actor_lr_current = self.actor_lr_current.clamp(config.ppo.actor_learning_rate * lr_min_clamp, config.ppo.actor_learning_rate);}
+            critic_lr_current = critic_lr_current.clamp(config.ppo.critic_learning_rate * lr_min_clamp, config.ppo.critic_learning_rate); 
         }
-        self.policy_optimizer.set_learning_rate(actor_lr_current);
+        self.policy_optimizer.set_learning_rate(self.actor_lr_current);
         self.value_optimizer.set_learning_rate(critic_lr_current);
-        for _ in 0..ppo_config.num_epochs {
+        for _ in 0..config.ppo.num_epochs {
             indices.shuffle(&mut self.random_generator);
-            let batches = indices.chunks(ppo_config.minibatch);
+            let batches = indices.chunks(config.ppo.minibatch);
             for chunk in batches {
                 let index_tensor = Tensor::from_vec(Vec::from(chunk), chunk.len(), &self.device)?;
                 let obs = rollout_tensors.obs.index_select(&index_tensor, 0)?;
                 let actions = rollout_tensors.actions.index_select(&index_tensor, 0)?;
+                let gates = rollout_tensors.gates.index_select(&index_tensor, 0)?;
                 let log_probs = rollout_tensors.log_probs.index_select(&index_tensor, 0)?;
                 let mut advantages = rollout_tensors.advantages.index_select(&index_tensor, 0)?;
-                if ppo_config.advantage_normalization {
+                if config.ppo.advantage_normalization {
                     advantages = normalize_advantages(&advantages)?};
                 let returns = rollout_tensors.returns.index_select(&index_tensor, 0)?;
                 let critic_value = self.value_net.forward(&obs)?;
-                let log_prob_new = self.policy_net.log_prob(&obs, &actions)?;
-                let sample_log_prob = self.policy_net.sample(&obs)?.2;
+                let gate_entropy = self.policy_net.entropy(&obs)?;
+                let log_prob_new = self.policy_net.log_prob(&obs, &actions, &gates)?;
+                let policy_samples= self.policy_net.sample(&obs)?;
+                let (kl_estimate, kl_clip) = kl_stats(&log_prob_new, &log_probs, config.ppo.clip_epsilon)?;
                 let loss = combined_loss(&log_prob_new, 
                     &log_probs, 
-                    &advantages, 
-                    ppo_config.clip_epsilon, 
+                    &advantages,
+                    config.ppo.clip_epsilon, 
                     &critic_value, 
                     &returns, 
-                    ppo_config.value_coeff, 
-                    ppo_config.entropy_coeff,
-                    &sample_log_prob)?;
+                    config.ppo.value_coeff, 
+                    config.ppo.entropy_coeff / config.env.k as f32,
+                    config.ppo.gate_entropy_coeff,
+                    &policy_samples.log_prob,
+                    &gate_entropy)?;
                 let mut grad = loss.combined_loss.backward()?;
                 // Get the summed absolute value of the gradients
                 let value_grad_norm = gradient_norm(&mut grad, &self.value_map)?;
                 let policy_grad_norm = gradient_norm(&mut grad, &self.policy_map)?;
                 // Gradient clipping (to avoid exploding gradients)
-                if let Some(max_norm) = ppo_config.max_grad_norm {
+                if let Some(max_norm) = config.ppo.max_grad_norm {
                     gradient_clip(&mut grad, &self.value_map, value_grad_norm, max_norm)?;
                     gradient_clip(&mut grad, &self.policy_map, policy_grad_norm, max_norm)?;
 
@@ -150,7 +173,10 @@ impl Trainer {
                 value_total_grad_norm += value_grad_norm;
                 policy_loss_total += loss.policy_loss;
                 value_loss_total += loss.value_loss;
-                entropy_total += loss.policy_entropy;
+                entropy_cont_total += loss.entropy_cont;
+                entropy_gate_total += loss.gate_entropy;
+                kl_divergence += kl_estimate;
+                kl_divergence_clip_frac += kl_clip;
                 minibatch_counter += 1;
             }       
         }
@@ -158,22 +184,30 @@ impl Trainer {
         let num_minibatches = minibatch_counter as f32;
         let mean_val_loss = value_loss_total / num_minibatches; 
         let policy_loss_mean = policy_loss_total / num_minibatches;
-        let policy_entropy_mean = entropy_total / num_minibatches;
+        let policy_entropy_mean = entropy_cont_total / num_minibatches;
+        let gate_entropy_mean = entropy_gate_total / num_minibatches;
         let policy_grad_mean = policy_total_grad_norm / num_minibatches;
         let value_grad_mean = value_total_grad_norm / num_minibatches;
         let policy_grad_clip_frac = policy_num_grad_clips as f32 / num_minibatches;
         let value_grad_clip_frac = value_num_grad_clips as f32 / num_minibatches;
+        let kl_divergence_mean = kl_divergence / num_minibatches;
+        let kl_div_clip_frac_mean = kl_divergence_clip_frac / num_minibatches;
+
+        self.last_kl_divergence_mean = kl_divergence_mean;
 
         let update_stats = UpdateStats{
             value_loss: mean_val_loss,
             policy_loss: policy_loss_mean,
             policy_entropy: policy_entropy_mean,
+            gate_entropy: gate_entropy_mean,
             policy_grad_norm: policy_grad_mean,
             value_grad_norm: value_grad_mean,
             policy_grad_clip_fraction: policy_grad_clip_frac,
             value_grad_clip_fraction: value_grad_clip_frac,
-            actor_lr_current,
+            actor_lr_current: self.actor_lr_current,
             critic_lr_current,
+            kl_divergence_mean,
+            kl_div_clip_frac_mean,
         };
         Ok(update_stats)
     }
@@ -184,6 +218,26 @@ fn normalize_advantages(advantages: &Tensor) -> Result<Tensor> {
     let std_dev = advantages.broadcast_sub(&mean)?.sqr()?.mean_all()?.sqrt()?;
     let norm_adv = advantages.broadcast_sub(&mean)?.broadcast_div(&(std_dev + 1e-8_f64)?)?;
     Ok(norm_adv)
+}
+
+fn kl_stats(log_probs_new: &Tensor, log_probs_old: &Tensor, eps: f32) -> Result<(f32, f32)> {
+    let kl_ratio = log_probs_new.broadcast_sub(&log_probs_old)?.exp()?;
+    let ratio_sub_1 = (kl_ratio - 1.0_f64)?;
+    let probs_diff = log_probs_new.broadcast_sub(log_probs_old)?;
+    let kl_estimate = ratio_sub_1.broadcast_sub(&probs_diff)?.mean_all()?.to_scalar::<f32>()?;
+    let clip = ratio_sub_1.abs()?.gt(eps)?.to_dtype(DType::F32)?.mean_all()?.to_scalar::<f32>()?;
+    Ok((kl_estimate, clip))
+}
+
+fn adaptive_lr(lr: f64, kl_div: f32, target_kl: f32) -> f64{
+    let new_lr = if kl_div > target_kl * 2.0 {
+        (lr / 1.5_f64).max(1e-5)
+    } else if kl_div < target_kl / 2.0 {
+        (lr * 1.5_f64).min(1e-2)
+    } else {
+        lr
+    };
+    new_lr
 }
 
 fn gradient_norm(gradients: &GradStore, map: &VarMap) -> Result<f32> {
@@ -267,12 +321,15 @@ pub fn combined_loss(
     returns: &Tensor,
     value_coeff: f32, 
     entropy_coeff: f32,
+    gate_entropy_coeff: f32,
     sample_log_prob: &Tensor,
+    gate_entropy: &Tensor,
     ) ->Result<LossStats> {
     let value_loss = value_loss(current_values, returns)?;
     let value_loss_scaled = (&value_loss * value_coeff as f64)?; 
-    let entropy_bonus = entropy_bonus(sample_log_prob)?;
-    let entropy_bonus_scaled = (&entropy_bonus * entropy_coeff as f64)?;
+    let entropy_gate = gate_entropy.mean_all()?;
+    let entropy_cont = entropy_bonus(sample_log_prob)?;
+    let entropy_bonus_scaled = (&entropy_cont * entropy_coeff as f64)?.broadcast_add(&(&entropy_gate * gate_entropy_coeff as f64)?)?;
     let clipped_surrogate_loss = clipped_surrogate_loss(log_prob_new, log_prob_old, advantages, clip_epsilon)?;
     let surrogate_val_loss_combined = clipped_surrogate_loss.broadcast_add(&value_loss_scaled)?;
     let total_loss = surrogate_val_loss_combined.broadcast_sub(&entropy_bonus_scaled)?;
@@ -280,6 +337,7 @@ pub fn combined_loss(
         combined_loss: total_loss, 
         value_loss: value_loss.to_scalar::<f32>()?, 
         policy_loss: clipped_surrogate_loss.to_scalar()?, 
-        policy_entropy: entropy_bonus.to_scalar::<f32>()?
+        entropy_cont: entropy_cont.to_scalar::<f32>()?,
+        gate_entropy: entropy_gate.to_scalar::<f32>()?,
     })
 }

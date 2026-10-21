@@ -6,3 +6,8 @@ pub mod trainer;
 pub mod logger;
 pub mod fft;
 pub mod spectrum;
+pub mod spectral_loss;
+pub mod wavetable_oscillators;
+pub mod plotter;
+pub mod audio_device_config;
+pub mod audio_stream;

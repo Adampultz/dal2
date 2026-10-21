@@ -14,12 +14,18 @@ impl MsFft {
 }
 
 pub struct Mssl {
-
+    pub ms_fft: MsFft
 }
 
 impl Mssl {
     pub fn new(config: Config) {
         let ms_fft = MsFft::new(config.fft.fft_scales);
+    }
+
+    pub fn get_mssl(agent_sample: f32, target_sample: f32) -> Option<f32> {
+
+
+        None
     }
 
 }
