@@ -119,6 +119,9 @@ impl RolloutBuffer{
                 let final_observation = Tensor::from_vec(next_obs.to_vec(), (1, self.obs_dim), &self.device)?;
                 let final_observation_tensor = value_net.forward(&final_observation)?;
                 self.final_values[i] = final_observation_tensor.reshape(())?.to_scalar::<f32>()?;
+                let (target_frequencies_measured, target_amps_measured) = env.measure_target();
+                let t_f_m =target_frequencies_measured.to_vec();
+                let t_a_m = target_amps_measured.to_vec();
                 let episode_logger = EpisodeLogger{
                 start_freqs: self.start_freqs.clone(),
                 start_amps: self.start_amps.clone(),
@@ -126,6 +129,8 @@ impl RolloutBuffer{
                 end_amps: env.instrument.get_amplitudes().to_vec(),
                 target_freq: env.target.get_frequencies().to_vec(),
                 target_amps: env.target.get_amplitudes().to_vec(),
+                target_frequencies_measured: t_f_m,
+                target_amplitudes_measured: t_a_m,
                 episode: self.episode_counter,
                 };
                 println!("Episode {} done", episode_logger.episode);  

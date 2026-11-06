@@ -11,3 +11,6 @@ pub mod wavetable_oscillators;
 pub mod plotter;
 pub mod audio_device_config;
 pub mod audio_stream;
+pub mod synth;
+pub mod audio_backend;
+pub mod pitch_tracker;

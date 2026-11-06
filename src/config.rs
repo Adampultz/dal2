@@ -25,6 +25,7 @@ pub struct Config {
     pub random_seed: Option<u64>,
     pub log_path: String,
     pub agent: String,
+    pub analysis: AnalysisConfig,
 }
 
 
@@ -64,6 +65,15 @@ pub struct RewardConfig {
 pub struct AudioConfig {
     pub sample_rate: usize,
     pub wavetable_size: usize,
+    pub output_device_idx: Option<usize>, // None = system default output device
+    pub buffer_size: Option<u32>,         // None = device default buffer size
+    pub output_gain: f32,                 // playback level only; the analysis gets the raw signal
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalysisConfig {
+    pub yin_dip_thresh: f32,                // playback level only; the analysis gets the raw signal
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -73,6 +83,12 @@ pub struct FftConfig {
     pub audio_chunk_size: usize,
     pub hop_size_divisor: usize,
     pub cutoff_freq: f32,
+    pub envelope_width: f32,
+    pub envelope_minimum_bins: usize,
+    pub minimum_contrast_db: f32,
+    pub absolute_floor_db: f32,
+    pub minimum_spacing_cents: f32,
+    pub minimum_spacing_bins: usize,
     pub num_bands_per_octave: usize,
 }
 
@@ -88,6 +104,7 @@ pub struct PpoConfig {
     pub gae_lambda: f32,
     pub clip_epsilon: f32,
     pub entropy_coeff: f32,
+    pub target_entropy_per_dim: f32,
     pub gate_entropy_coeff: f32,
     pub value_coeff: f32,
     pub rollout_steps: usize,
@@ -125,6 +142,10 @@ impl Default for Config {
                 obs_mag_scale_id: 3,
             },
 
+            analysis: AnalysisConfig { 
+                yin_dip_thresh: 0.12,
+            },
+
             reward: RewardConfig {
                 eps: 1e-5,
                 normalize_log_mags: true,
@@ -146,12 +167,13 @@ impl Default for Config {
                 gae_lambda: 0.95,
                 clip_epsilon: 0.2,
                 entropy_coeff: 0.04,
+                target_entropy_per_dim: -0.5,
                 gate_entropy_coeff: 0.001,
                 value_coeff: 0.5,
                 rollout_steps: 2048,
                 num_epochs: 10,
                 minibatch: 64,
-                total_timesteps: 20000000,
+                total_timesteps: 1000000000,
                 max_grad_norm: Some(0.5),
                 advantage_normalization: true,
             },
@@ -163,6 +185,9 @@ impl Default for Config {
             audio: AudioConfig {
                 sample_rate: 48000,
                 wavetable_size: 4096,
+                output_device_idx: None,
+                buffer_size: None,
+                output_gain: 0.1,
             },
 
             fft: FftConfig { 
@@ -170,10 +195,16 @@ impl Default for Config {
                 audio_chunk_size: 8192,
                 hop_size_divisor: 4,
                 cutoff_freq: 8000.0,
+                envelope_width: 0.25,
+                minimum_contrast_db: 6.0,
+                absolute_floor_db: -60.0,
+                envelope_minimum_bins: 15,
+                minimum_spacing_cents: 50.0,
+                minimum_spacing_bins: 3,
                 num_bands_per_octave: 12, 
             },
             
-            headless: false,
+            headless: true,
             device: DeviceChoice::Cpu,
             random_seed: Some(214),
             log_path: "stats/logs".to_string(),

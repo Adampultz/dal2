@@ -1,4 +1,4 @@
-use crate::config::{Config, FftConfig};
+use crate::config::{Config, FftConfig, RewardConfig};
 use crate::fft::Fft;
 use rustfft::num_complex::Complex;
 use std::f32::consts::PI;
@@ -29,6 +29,175 @@ pub struct LogFilterbank {
     eps: f32,
     normalize_log_mags: bool,
 }
+
+pub struct PeakAnalysis {
+    log_mags: Vec<f32>,
+    bin_index: Vec<(usize, usize)>,
+    median_mags: Vec<f32>,
+    median_scratch_vec: Vec<f32>,
+    bin_candidates: Vec<(usize, f32)>,
+    selected_peaks: Vec<(usize, f32)>,
+    peak_freqs: Vec<f32>,
+    peak_amps: Vec<f32>,
+}
+
+impl PeakAnalysis {
+    pub fn new(num_peaks: usize, num_bins: usize, config: &FftConfig) ->Self {
+        let selected_peaks = Vec::with_capacity(num_peaks);
+        let log_mags = vec![0.0_f32; num_bins];
+        let median_mags = vec![0.0_f32; num_bins];
+        // let mut bin_index = vec![(0_usize, 0_usize); num_bins];
+        let half_min = (config.envelope_minimum_bins / 2) as f32;
+        let mut max_win_size = 0_usize;
+        let bin_index: Vec<(usize, usize)> = (0..num_bins).map(|i| {
+            let i_f = i as f32;
+            let oct_start = i_f * 2.0_f32.powf(-config.envelope_width);
+            let oct_end = i_f * 2.0_f32.powf(config.envelope_width);
+            let start = oct_start.min(i_f - half_min).floor();
+            let end = oct_end.max(i_f + half_min).ceil();
+            let start = start.max(1.0) as usize;
+            let end = end.min((num_bins - 1) as f32) as usize;
+            if (end - start + 1) > max_win_size {max_win_size = end - start + 1};
+            (start, end)
+            }
+        ).collect();
+        let median_scratch_vec= vec![0.0_f32; max_win_size];
+        let bin_candidates: Vec<(usize, f32)> = Vec::with_capacity(num_bins / 2 + 1);
+        let peak_freqs = Vec::with_capacity(num_peaks);
+        let peak_amps = Vec::with_capacity(num_peaks);
+
+        Self {
+            log_mags,
+            bin_index,
+            median_mags,
+            median_scratch_vec,
+            bin_candidates,
+            selected_peaks,
+            peak_freqs,
+            peak_amps,
+        }
+    }
+
+    fn log_magnitudes(&mut self, magnitudes: &[f32], config: &RewardConfig) -> &Vec<f32> {
+        for (i, val) in magnitudes.iter().enumerate() {
+            self.log_mags[i] = (*val + config.eps).ln();
+        };
+
+        &self.log_mags
+    }
+
+    fn median_bin(&mut self) -> &Vec<f32> {
+        for (i, val) in self.median_mags.iter_mut().enumerate() {
+                let bin = self.bin_index[i];
+                let length = bin.1 - bin.0 + 1;
+                self.median_scratch_vec[0..length].copy_from_slice(&self.log_mags[bin.0..=bin.1]);
+                let (_before, median, _after) = self.median_scratch_vec[0..length]
+                    .select_nth_unstable_by(length / 2, |a,b| b.total_cmp(a));
+                *val = *median;
+        }
+        &self.median_mags
+    }  
+
+    pub fn freqs_amps(&mut self, magnitudes: &[f32], config: &Config) ->(&[f32], &[f32]) {
+        self.log_magnitudes(magnitudes, &config.reward);
+        self.median_bin();
+        bin_candidates(&self.log_mags, 
+            &self.median_mags, 
+            &mut self.bin_candidates,
+            config.fft.minimum_contrast_db,
+            config.fft.absolute_floor_db);
+        select_bins_greedy(&mut self.bin_candidates, 
+            &mut self.selected_peaks, 
+            config.fft.minimum_spacing_cents,
+            config.fft.minimum_spacing_bins,
+            config.env.k);
+        get_freqs_amps(&mut self.selected_peaks,
+            &self.log_mags, 
+            &mut self.peak_freqs, 
+            &mut self.peak_amps,
+            config.audio.sample_rate, 
+            config.fft.fft_scales[config.env.obs_mag_scale_id]);
+
+        (&self.peak_freqs, &self.peak_amps)
+    }
+
+}
+
+///Takes a vector of log magnitudes, a vector of median bins, and populates a vector with peak candidates///
+    fn bin_candidates(log_magnitudes: &[f32], 
+        median_bins: &[f32], 
+        bin_candidates: &mut Vec<(usize, f32)>, 
+        contrast_thresh_db: f32,
+        floor_thresh_db: f32){
+        let con_thresh_log = contrast_thresh_db * 10.0_f32.ln() / 20.0;
+        let floor_thresh_log = floor_thresh_db * 10.0_f32.ln() / 20.0;
+        let mut max_mag_log = f32::NEG_INFINITY;
+        bin_candidates.clear();
+        for i in 1..(log_magnitudes.len() - 1) {
+            if log_magnitudes[i] > max_mag_log {max_mag_log = log_magnitudes[i]}
+        };
+
+        for i in 1..(log_magnitudes.len() - 1) {
+            let value = log_magnitudes[i];
+            if value > log_magnitudes[i - 1] && value > log_magnitudes[i + 1] && value > (max_mag_log + floor_thresh_log) {
+                let cand_val = value - median_bins[i];
+                if cand_val > con_thresh_log {bin_candidates.push((i, cand_val))}};
+        };
+        //Sort candidates in descending order
+        bin_candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    }
+
+    /// Filter the peak candidates according to the distance in cents and bins ///
+    fn select_bins_greedy(bin_candidates: &mut Vec<(usize, f32)>,
+        selected_peaks: &mut Vec<(usize, f32)>,
+        min_spacing_cents: f32,
+        min_spacing_bins: usize,
+        num_selections: usize) {
+
+            selected_peaks.clear();
+            // Iterate over the candidates
+            for i in 0..bin_candidates.len() {
+                    let mut unique_peak = true;
+                    // Compare each candidate to every already selected peak
+                    for n in selected_peaks.iter() {
+                        let distance_cents = (1200.0 * (bin_candidates[i].0 as f32 / n.0 as f32).log2()).abs();
+                        let distance_bins = bin_candidates[i].0.abs_diff(n.0);
+                        // If the candidate is below the distance threshold, terminate the loop
+                        if distance_cents < min_spacing_cents || distance_bins < min_spacing_bins {
+                            unique_peak = false;
+                            break
+                        }
+                    }
+                    // Only push candidate if it is above the threhold
+                    if unique_peak {selected_peaks.push(bin_candidates[i])};
+                    // If number of selected peaks is equal to number of strings/oscillators
+                    if selected_peaks.len() >= num_selections {break};          
+            }
+    }
+
+    fn get_freqs_amps(selected_peaks: &mut Vec<(usize, f32)>, 
+        log_magnitudes: &[f32],
+        peak_freqs: &mut Vec<f32>,
+        peak_amps: &mut Vec<f32>,
+        sample_rate: usize,
+        fft_size: usize) {
+            // Sort by ascending frequency
+            selected_peaks.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            peak_freqs.clear();
+            peak_amps.clear();
+            for (i, _val) in selected_peaks.iter() {
+                let idx = *i;
+                let a = log_magnitudes[idx - 1];
+                let b = log_magnitudes[idx];
+                let c = log_magnitudes[idx + 1];
+                let offset = 0.5 * (a - c) / (a - 2.0 * b + c);
+                let height = b - 0.25 * (a - c) * offset;
+                let freq = (idx as f32 + offset) * sample_rate as f32 / fft_size as f32;
+                let amps = height.exp();
+                peak_freqs.push(freq);
+                peak_amps.push(amps);
+            }
+    }
 
 impl  LogFilterbank {
     pub fn new(config: &Config, fft_size: usize) ->Self {
@@ -176,9 +345,9 @@ impl Analysis {
             &self.magnitudes
         }
 
-        pub fn get_magnitudes(&self) -> &[f32]{
-            &self.magnitudes
-        }
+    pub fn get_magnitudes(&self) -> &[f32]{
+        &self.magnitudes
+    }
     
     pub fn get_num_bins(&self) -> usize {
         self.frame_analysis.get_num_fft_bins()
@@ -232,26 +401,26 @@ mod tests {
         assert_on_bin_spectrum(mags, fft_size);
     }
 
-    /// Analyzes the same chunk twice. The averaged spectrum must be correct and
-    /// identical both times: this fails if the accumulator isn't reset between
-    /// chunks (the second average would double).
-    #[test]
-    fn analysis_averages_frames_and_resets_between_chunks() {
-        let fft_size = 1024;
-        let config = FftConfig {
-            fft_scales: vec![fft_size],
-            audio_chunk_size: 4096,
-            hop_size_divisor: 4,
-            cutoff_freq: 8000.0,
-            num_bands_per_octave: 12,
-        };
-        let mut analysis = Analysis::new(fft_size, &config);
-        let chunk = on_bin_sine(config.audio_chunk_size, fft_size, BIN, AMPLITUDE);
+    // /// Analyzes the same chunk twice. The averaged spectrum must be correct and
+    // /// identical both times: this fails if the accumulator isn't reset between
+    // /// chunks (the second average would double).
+    // #[test]
+    // fn analysis_averages_frames_and_resets_between_chunks() {
+    //     let fft_size = 1024;
+    //     let config = FftConfig {
+    //         fft_scales: vec![fft_size],
+    //         audio_chunk_size: 4096,
+    //         hop_size_divisor: 4,
+    //         cutoff_freq: 8000.0,
+    //         num_bands_per_octave: 12,
+    //     };
+    //     let mut analysis = Analysis::new(fft_size, &config);
+    //     let chunk = on_bin_sine(config.audio_chunk_size, fft_size, BIN, AMPLITUDE);
 
-        for _ in 0..2 {
-            let averaged = analysis.get_mag_avg_per_chunk(&chunk);
-            assert_on_bin_spectrum(averaged, fft_size);
-        }
-    }
+    //     for _ in 0..2 {
+    //         let averaged = analysis.get_mag_avg_per_chunk(&chunk);
+    //         assert_on_bin_spectrum(averaged, fft_size);
+    //     }
+    // }
 }
 

@@ -20,10 +20,17 @@ fn main() -> anyhow::Result<()>{
         r.store(true, Ordering::SeqCst);
     }).expect("Error setting Ctrl-C handler");
 
-    let config = Config::default();
+    let mut config = Config::default();
+    // Command-line override of the config's headless switch
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--headless") {
+        config.headless = true;
+    } else if args.iter().any(|a| a == "--realtime") {
+        config.headless = false;
+    }
     let num_actions = config.env.k * 2;
     let mut logger = MainLog::new(&config)?;
-    let mut environment = EnvHandler::new(&config);
+    let mut environment = EnvHandler::new(&config)?;
     let num_obs = environment.get_obs_len();
     let mut trainer = Trainer::new(config.clone(),
         num_obs,
@@ -53,6 +60,9 @@ fn main() -> anyhow::Result<()>{
         let update_stats = trainer.update_step(i, &rollout_buffer, &config)?;
         let (open_gate_share_freq, open_gate_share_amp) = rollout_buffer.mean_open_gates(config.env.k);
         let (action_overshoot, margin_overshoot) = rollout_buffer.mean_overshoot();
+        let (target_frequencies_measured, target_amps_measured) = environment.measure_target();
+        let t_f_m =target_frequencies_measured.to_vec();
+        let t_a_m = target_amps_measured.to_vec();
         let rollout_logger = RolloutLogger{
             episode: rollout_buffer.get_episode_count(),
             mean_reward: rollout_buffer.mean_rewards(),
@@ -70,12 +80,16 @@ fn main() -> anyhow::Result<()>{
             instrument_amplitudes: environment.instrument.get_amplitudes().to_vec(),
             target_frequencies: environment.target.get_frequencies().to_vec(),
             target_amplitudes: environment.target.get_amplitudes().to_vec(),
+            target_frequencies_measured: t_f_m,
+            target_amplitudes_measured: t_a_m,
             mean_action_overshoot: action_overshoot,
             mean_margin_overshoot: margin_overshoot,
             open_gate_share_freq: open_gate_share_freq,
             open_gate_share_amp: open_gate_share_amp,
             kl_divergence_mean: update_stats.kl_divergence_mean,
             kl_div_clip_frac_mean: update_stats.kl_div_clip_frac_mean,
+            entropy_coeff: update_stats.entropy_coeff_current,
+            entropy_per_dim: update_stats.entropy_per_dim,
             };
 
   

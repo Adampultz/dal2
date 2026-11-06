@@ -130,7 +130,7 @@ fn plot_rollouts(out: &str, config: &Config, rollouts: &[RolloutLogger]) -> Plot
     let x: Vec<f64> = (1..=rollouts.len()).map(|i| i as f64 * rollout_steps).collect();
     let col = |f: &dyn Fn(&RolloutLogger) -> f64| -> Vec<f64> { rollouts.iter().map(f).collect() };
 
-    let num_panels = 9;
+    let num_panels = 11;
     let height = HEADER_HEIGHT + num_panels * PANEL_HEIGHT;
     let root = SVGBackend::new(out, (WIDTH, height)).into_drawing_area();
     root.fill(&WHITE)?;
@@ -194,6 +194,19 @@ fn plot_rollouts(out: &str, config: &Config, rollouts: &[RolloutLogger]) -> Plot
     )?;
     line_panel(&panels[7], "Mean KL divergence", &x, &[("kl div", col(&|r| r.kl_divergence_mean as f64))], false, None)?;
     line_panel(&panels[8], "Mean KL divergence clip ratio", &x, &[("kl div kl_div_clip_frac_mean", col(&|r| r.kl_div_clip_frac_mean as f64))], false, None)?;
+    let target_entropy = config.ppo.target_entropy_per_dim as f64;
+    line_panel(
+        &panels[9],
+        "Continuous entropy per open dimension",
+        &x,
+        &[
+            ("per open dimension", col(&|r| r.entropy_per_dim as f64)),
+            ("target", col(&|_| target_entropy)),
+        ],
+        false,
+        None,
+    )?;
+    line_panel(&panels[10], "Entropy coefficient (log)", &x, &[("coefficient", col(&|r| r.entropy_coeff as f64))], true, None)?;
     root.present()?;
     Ok(())
 }

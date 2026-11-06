@@ -22,6 +22,8 @@ pub struct Trainer {
     random_generator: StdRng,
     actor_lr_current: f64,
     last_kl_divergence_mean: f32,
+    entropy_per_dim: f32,
+    adaptive_entropy: f32,
 }
 
 pub struct UpdateStats {
@@ -37,6 +39,8 @@ pub struct UpdateStats {
     pub critic_lr_current: f64,
     pub kl_divergence_mean: f32,
     pub kl_div_clip_frac_mean: f32,
+    pub entropy_coeff_current: f32,
+    pub entropy_per_dim: f32,
 }
 struct LossStats {
     combined_loss: Tensor,
@@ -82,6 +86,9 @@ impl Trainer {
             random_generator,
             actor_lr_current,
             last_kl_divergence_mean: config.ppo.target_kl,
+            entropy_per_dim: config.ppo.target_entropy_per_dim,
+            // Start from the fixed per-oscillator setting used so far (entropy_coeff / k)
+            adaptive_entropy: config.ppo.entropy_coeff / config.env.k as f32,
         })
     }
 
@@ -100,6 +107,7 @@ impl Trainer {
         let mut value_loss_total = 0.0_f32;
         let mut entropy_cont_total = 0.0_f32;
         let mut entropy_gate_total = 0.0_f32;
+        let mut open_gates_total = 0.0_f32;
         let mut value_total_grad_norm = 0.0_f32;
         let mut policy_total_grad_norm = 0.0_f32;
         let mut policy_num_grad_clips = 0_usize;
@@ -122,6 +130,8 @@ impl Trainer {
         }
         self.policy_optimizer.set_learning_rate(self.actor_lr_current);
         self.value_optimizer.set_learning_rate(critic_lr_current);
+        // Adjust the entropy coefficient once per update, from the previous update's entropy per open dimension
+        self.adaptive_entropy = adaptive_entropy(self.entropy_per_dim, self.adaptive_entropy, config.ppo.target_entropy_per_dim);
         for _ in 0..config.ppo.num_epochs {
             indices.shuffle(&mut self.random_generator);
             let batches = indices.chunks(config.ppo.minibatch);
@@ -147,7 +157,7 @@ impl Trainer {
                     &critic_value, 
                     &returns, 
                     config.ppo.value_coeff, 
-                    config.ppo.entropy_coeff / config.env.k as f32,
+                    self.adaptive_entropy,
                     config.ppo.gate_entropy_coeff,
                     &policy_samples.log_prob,
                     &gate_entropy)?;
@@ -155,6 +165,8 @@ impl Trainer {
                 // Get the summed absolute value of the gradients
                 let value_grad_norm = gradient_norm(&mut grad, &self.value_map)?;
                 let policy_grad_norm = gradient_norm(&mut grad, &self.policy_map)?;
+                // Average number of open gates per sample in the fresh samples
+                let gates_drawn = policy_samples.gate_drawn.sum_all()?.to_scalar::<f32>()? / chunk.len() as f32;
                 // Gradient clipping (to avoid exploding gradients)
                 if let Some(max_norm) = config.ppo.max_grad_norm {
                     gradient_clip(&mut grad, &self.value_map, value_grad_norm, max_norm)?;
@@ -174,6 +186,7 @@ impl Trainer {
                 policy_loss_total += loss.policy_loss;
                 value_loss_total += loss.value_loss;
                 entropy_cont_total += loss.entropy_cont;
+                open_gates_total += gates_drawn;
                 entropy_gate_total += loss.gate_entropy;
                 kl_divergence += kl_estimate;
                 kl_divergence_clip_frac += kl_clip;
@@ -186,6 +199,7 @@ impl Trainer {
         let policy_loss_mean = policy_loss_total / num_minibatches;
         let policy_entropy_mean = entropy_cont_total / num_minibatches;
         let gate_entropy_mean = entropy_gate_total / num_minibatches;
+        let mean_open_gates = open_gates_total / num_minibatches;
         let policy_grad_mean = policy_total_grad_norm / num_minibatches;
         let value_grad_mean = value_total_grad_norm / num_minibatches;
         let policy_grad_clip_frac = policy_num_grad_clips as f32 / num_minibatches;
@@ -194,6 +208,7 @@ impl Trainer {
         let kl_div_clip_frac_mean = kl_divergence_clip_frac / num_minibatches;
 
         self.last_kl_divergence_mean = kl_divergence_mean;
+        if mean_open_gates > 0.5 {self.entropy_per_dim = policy_entropy_mean / mean_open_gates;};
 
         let update_stats = UpdateStats{
             value_loss: mean_val_loss,
@@ -208,6 +223,8 @@ impl Trainer {
             critic_lr_current,
             kl_divergence_mean,
             kl_div_clip_frac_mean,
+            entropy_coeff_current: self.adaptive_entropy,
+            entropy_per_dim: self.entropy_per_dim,
         };
         Ok(update_stats)
     }
@@ -238,6 +255,18 @@ fn adaptive_lr(lr: f64, kl_div: f32, target_kl: f32) -> f64{
         lr
     };
     new_lr
+}
+
+// Policy broader than the target: weaker entropy bonus; narrower: stronger. Dead band ±0.25
+fn adaptive_entropy(entropy_per_dim: f32, entropy_coeff: f32, target_entropy: f32) -> f32 {
+    let new_entropy_coeff = if entropy_per_dim > target_entropy + 0.25 {
+        (entropy_coeff / 1.5).max(1e-4)
+    } else if entropy_per_dim < target_entropy - 0.25 {
+        (entropy_coeff * 1.5).min(0.1)
+    } else {
+        entropy_coeff
+    };
+    new_entropy_coeff
 }
 
 fn gradient_norm(gradients: &GradStore, map: &VarMap) -> Result<f32> {

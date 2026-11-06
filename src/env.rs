@@ -1,7 +1,8 @@
 use crate::config::{Config, EnvironmentConfig};
 use crate::spectral_loss::SpectralLoss;
-use crate::spectrum::LogFilterbank;
-use crate::wavetable_oscillators::SineOscBank;
+use crate::spectrum::{LogFilterbank, PeakAnalysis};
+use crate::pitch_tracker::Yin;
+use crate::audio_backend::AudioBackend;
 use anyhow::Result;
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 
@@ -12,7 +13,8 @@ pub trait Env {
 }
 
 pub struct Instrument {
-    oscillator_bank: SineOscBank,
+    frequencies: Vec<f32>,
+    amplitudes: Vec<f32>,
     config: Config,
     state: Vec<f32>,
     random_generator: StdRng,
@@ -21,13 +23,22 @@ pub struct Instrument {
 }
 
 pub struct Target {
-    oscillator_bank: SineOscBank,
+    frequencies: Vec<f32>,
+    amplitudes: Vec<f32>,
     config: Config,
     state: Vec<f32>,
     random_generator: StdRng,
     freq_min_marg_bound: f32,
     freq_max_marg_bound: f32,
 }
+
+pub struct InstrumentMeasurements {
+    pub freq: f32,
+    pub amp: f32,
+    pub confidence: f32
+}
+
+
 
 pub struct EnvHandler {
     pub instrument: Instrument,
@@ -38,21 +49,30 @@ pub struct EnvHandler {
     log_filter_bank_env: LogFilterbank,
     log_filter_bank_instr: LogFilterbank,
     obs_vec: Vec<f32>,
+    audio: AudioBackend,
+    peak_analysis: PeakAnalysis,
+    pitch_tracker: Yin,
 }
 
 impl EnvHandler{
-    pub fn new(config: &Config) -> Self{
+    pub fn new(config: &Config) -> Result<Self>{
         let freq_min_marg_bound = config.env.freq_min_hz * 2.0_f32.powf(config.env.freq_margin_octaves);
         let freq_max_marg_bound = config.env.freq_max_hz / 2.0_f32.powf(config.env.freq_margin_octaves);
         let instrument = Instrument::new(config, freq_min_marg_bound, freq_max_marg_bound);
         let mut target = Target::new(config, freq_min_marg_bound, freq_max_marg_bound);
         let mssl = SpectralLoss::new(config);
+        let pitch_tracker = Yin::new(config);
         let log_filter_bank_env = LogFilterbank::new(&config, config.fft.fft_scales[config.env.obs_mag_scale_id]);
         let log_filter_bank_instr = LogFilterbank::new(&config, config.fft.fft_scales[config.env.obs_mag_scale_id]);
         let obs_vec = vec![0.0_f32; (log_filter_bank_env.get_log_filter_bank_len() * 2) + config.env.k * 2];
-        let _ = target.reset();
+        target.reset();
+        // Headless or real-time audio. One render here starts the target sounding
+        let mut audio = AudioBackend::new(config)?;
+        let peak_analysis = PeakAnalysis::new(config.env.k, mssl.get_cutoff_bin(), &config.fft);
+        audio.render(&target.state, &instrument.state)?;
 
-        Self { 
+
+        Ok(Self { 
             instrument,
             target, 
             mssl, 
@@ -61,12 +81,15 @@ impl EnvHandler{
             log_filter_bank_env,
             log_filter_bank_instr,
             obs_vec,
-        }
+            audio,
+            peak_analysis,
+            pitch_tracker,
+        })
     }
 
     pub fn reset(&mut self) -> Result<&Vec<f32>> {
-        let instrument_audio_chunk = self.instrument.reset()?;
-        let target_audio_chunk = self.target.step()?;
+        self.instrument.reset();
+        let (target_audio_chunk, instrument_audio_chunk) = self.audio.render(&self.target.state, &self.instrument.state)?;
         let _mss_loss = self.mssl.get_loss(target_audio_chunk, instrument_audio_chunk);  
         let _obs = compute_observation(
             &mut self.obs_vec,
@@ -74,31 +97,29 @@ impl EnvHandler{
             &self.instrument,
             &mut self.log_filter_bank_env,
             &mut self.log_filter_bank_instr,
-            &self.config.env);
-        // let obs_env = self.log_filter_bank_env.log_filter_bank(&self.mssl.get_magnitudes_target()[0..].to_vec()).to_vec();
-        // let obs_instr = self.log_filter_bank_instr.log_filter_bank(&self.mssl.get_magnitudes_instrument()[0..].to_vec()).to_vec();
-        // //Add both the target and instrument to the observation
-        // for i in 0..obs_env.len() {
-        //     self.obs_vec[i] = obs_env[i];
-        //     self.obs_vec[i + obs_env.len()] = obs_instr[i];
-        // }
-
-        // for i in 0..self.config.env.k {
-        //     let idx = i * 2 + (self.log_filter_bank_env.get_log_filter_bank_len() * 2);
-        //     self.obs_vec[idx] = self.normalize_log(self.instrument.get_frequencies()[i], self.config.env.freq_min_hz, self.config.env.freq_max_hz);
-        //     self.obs_vec[idx + 1] = self.normalize_log(self.instrument.get_amplitudes()[i], self.config.env.amp_min, self.config.env.amp_max);
-        // }
+            &self.config);
         self.step_count = 0; 
         Ok(&self.obs_vec) 
     }
+
+    pub fn measure_target(&mut self) ->(&[f32], &[f32]){
+        let num_bins = self.mssl.get_cutoff_bin();
+        let (frequencies, amps) = 
+        self.peak_analysis.freqs_amps(&self.mssl.get_magnitudes_target()[..num_bins], &self.config);
+        (frequencies, amps)
+    }
+
+    pub fn measure_instrument(&mut self) -> InstrumentMeasurements {
+        let freq = self.pitch_tracker.get_freq(audio_chunk)
+    } 
 
     pub fn get_obs_len(&self) -> usize{
         self.obs_vec.len()
     }
 
     pub fn step(&mut self, action: &Vec<f32>, gates: &Vec<f32>) -> Result<(&Vec<f32>, f32, f32, f32, (bool, bool))> {
-        let (instrument_audio_chunk, action_overshoot, margin_overshoot) = self.instrument.step(action, &gates)?;
-        let target_audio_chunk = self.target.step()?;
+        let (action_overshoot, margin_overshoot) = self.instrument.step(action, &gates);
+        let (target_audio_chunk, instrument_audio_chunk) = self.audio.render(&self.target.state, &self.instrument.state)?;
         let loss = self.mssl.get_loss(target_audio_chunk, instrument_audio_chunk);
         let movement_penalty = gates.iter().sum::<f32>() * self.config.reward.movement_penalty;
         let overshoot_penalty = action_overshoot * self.config.reward.boundary_penalty;
@@ -110,7 +131,7 @@ impl EnvHandler{
             &self.instrument,
             &mut self.log_filter_bank_env,
             &mut self.log_filter_bank_instr,
-            &self.config.env);
+            &self.config);
         self.step_count += 1;
         let terminated = false;
         let truncated = self.step_count >= self.config.env.episode_horizon;
@@ -130,10 +151,11 @@ impl EnvHandler{
     fn compute_observation(
         obs_vec: &mut Vec<f32>, 
         mssl: &SpectralLoss,
-        instrument: &Instrument, 
+        instrument: &Instrument,
         log_filter_bank_env: &mut LogFilterbank, 
         log_filter_bank_instr: &mut LogFilterbank, 
-        config: &EnvironmentConfig) { 
+        config: &Config) { 
+
         let obs_env = log_filter_bank_env.log_filter_bank(&mssl.get_magnitudes_target()[0..].to_vec()).to_vec();
         let obs_instr = log_filter_bank_instr.log_filter_bank(&mssl.get_magnitudes_instrument()[0..].to_vec()).to_vec();
         //Add both the target and instrument to the observation
@@ -141,11 +163,13 @@ impl EnvHandler{
             obs_vec[i] = obs_env[i];
             obs_vec[i + obs_env.len()] = obs_instr[i];
         }
-        for i in 0..config.k {
+
+        for i in 0..config.env.k {
             let idx = i * 2 + (log_filter_bank_env.get_log_filter_bank_len() * 2);
-            obs_vec[idx] = normalize_log(instrument.get_frequencies()[i], config.freq_min_hz, config.freq_max_hz);
-            obs_vec[idx + 1] = normalize_log(instrument.get_amplitudes()[i], config.amp_min, config.amp_max);
+            obs_vec[idx] = normalize_log(instrument.get_frequencies()[i], config.env.freq_min_hz, config.env.freq_max_hz);
+            obs_vec[idx + 1] = normalize_log(instrument.get_amplitudes()[i], config.env.amp_min, config.env.amp_max);
         }
+
     }
 
 impl Instrument {
@@ -157,21 +181,14 @@ impl Instrument {
             rand::make_rng()
         };
 
+        // Frequencies and amplitudes start at 0; they are set in reset()
         let state = vec![0.0_f32; dim];
         let frequencies = vec![0.0_f32; config.env.k];
         let amplitudes = vec![0.0_f32; config.env.k];
 
-        // Initialize an oscillator bank with 0 frequencies and amplitudes (they will be set in reset())
-        let oscillator_bank = SineOscBank::new(
+        Self {
             frequencies,
             amplitudes,
-            config.audio.wavetable_size,
-            config.audio.sample_rate,
-            config.fft.audio_chunk_size,
-        );
-
-        Self {
-            oscillator_bank,
             config: config.clone(),
             state,
             random_generator,
@@ -180,7 +197,7 @@ impl Instrument {
         }
     }
 
-    pub fn reset(&mut self) -> Result<&[f32]> {
+    pub fn reset(&mut self) {
         self.state = random_state(
             &mut self.random_generator,
             self.state.len(),
@@ -188,13 +205,11 @@ impl Instrument {
             self.freq_min_marg_bound,
             self.freq_max_marg_bound
         );
-
-        self.oscillator_bank.update_state(&self.state);
-        let audio_chunk = self.oscillator_bank.get_sample_chunk();
-        Ok(audio_chunk)
+        split_state(&self.state, &mut self.frequencies, &mut self.amplitudes);
     }
 
-    pub fn step(&mut self, action: &Vec<f32>, gates: &Vec<f32>) -> Result<(&[f32], f32, f32)> {
+    // Applies the action to the state; the audio for the new state comes from the AudioBackend
+    pub fn step(&mut self, action: &Vec<f32>, gates: &Vec<f32>) -> (f32, f32) {
         debug_assert_eq!(
             action.len(),
             self.state.len(),
@@ -230,21 +245,19 @@ impl Instrument {
             };
         }
 
-        self.oscillator_bank.update_state(&self.state);
+        split_state(&self.state, &mut self.frequencies, &mut self.amplitudes);
 
         let margin_overshoot = margin_overshoot(&self.state,self.freq_min_marg_bound, self.freq_max_marg_bound);
 
-        let audio_chunk = self.oscillator_bank.get_sample_chunk();
-
-        Ok((audio_chunk, action_overshoot, margin_overshoot))
+        (action_overshoot, margin_overshoot)
     }
 
     pub fn get_frequencies(&self) -> &[f32] {
-        self.oscillator_bank.get_frequencies()
+        &self.frequencies
     }
 
     pub fn get_amplitudes(&self) -> &[f32] {
-        self.oscillator_bank.get_amplitudes()
+        &self.amplitudes
     }
 }
 
@@ -257,20 +270,16 @@ impl Target {
             rand::make_rng()
         };
 
+        // Frequencies and amplitudes start at 0; they are set in reset()
         let state = vec![0.0_f32; dim];
         let frequencies = vec![0.0_f32; config.env.k];
         let amplitudes = vec![0.0_f32; config.env.k];
-        // Initialize an oscillator bank with 0 frequencies and amplitudes (they will be set in reset())
-        let oscillator_bank = SineOscBank::new(
-            frequencies,
-            amplitudes,
-            config.audio.wavetable_size,
-            config.audio.sample_rate,
-            config.fft.audio_chunk_size,
-        );
+        let frequencies_measured = vec![0.0_f32; config.env.k];
+        let amplitudes_measured = vec![0.0_f32; config.env.k];
 
         Self {
-            oscillator_bank,
+            frequencies,
+            amplitudes,
             config: config.clone(),
             state,
             random_generator,
@@ -279,7 +288,7 @@ impl Target {
         }
     }
 
-    pub fn reset(&mut self) -> Result<&[f32]> {
+    pub fn reset(&mut self) {
         self.state = random_state(
             &mut self.random_generator,
             self.state.len(),
@@ -287,25 +296,23 @@ impl Target {
             self.freq_min_marg_bound,
             self.freq_max_marg_bound,
         );
-
-        self.oscillator_bank.update_state(&self.state);
-        let audio_chunk = self.oscillator_bank.get_sample_chunk();
-        Ok(audio_chunk)
-    }
-
-    pub fn step(&mut self) -> Result<(&[f32])> {
-        self.oscillator_bank.update_state(&self.state);
-        let audio_chunk = self.oscillator_bank.get_sample_chunk();
-
-        Ok(audio_chunk)
+        split_state(&self.state, &mut self.frequencies, &mut self.amplitudes);
     }
 
     pub fn get_frequencies(&self) -> &[f32] {
-        self.oscillator_bank.get_frequencies()
+        &self.frequencies
     }
 
     pub fn get_amplitudes(&self) -> &[f32] {
-        self.oscillator_bank.get_amplitudes()
+        &self.amplitudes
+    }
+}
+
+/// Copies an interleaved `[freq_0, amp_0, freq_1, amp_1, ...]` state into separate vectors.
+fn split_state(state: &[f32], frequencies: &mut Vec<f32>, amplitudes: &mut Vec<f32>) {
+    for (i, slot) in state.chunks_exact(2).enumerate() {
+        frequencies[i] = slot[0];
+        amplitudes[i] = slot[1];
     }
 }
 

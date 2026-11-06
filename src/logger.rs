@@ -31,10 +31,14 @@ pub struct RolloutLogger {
     pub instrument_amplitudes: Vec<f32>,
     pub target_frequencies: Vec<f32>,
     pub target_amplitudes: Vec<f32>,
+    pub target_frequencies_measured: Vec<f32>,
+    pub target_amplitudes_measured: Vec<f32>,
     pub mean_action_overshoot: f32,
     pub mean_margin_overshoot: f32,
     pub kl_divergence_mean: f32,
     pub kl_div_clip_frac_mean: f32,
+    pub entropy_coeff: f32,
+    pub entropy_per_dim: f32,
     pub episode: usize,
 }
 
@@ -48,6 +52,8 @@ pub struct EpisodeLogger {
     pub start_amps: Vec<f32>,
     pub end_amps: Vec<f32>,
     pub target_amps: Vec<f32>,
+    pub target_frequencies_measured: Vec<f32>,
+    pub target_amplitudes_measured: Vec<f32>,
 }
 
 #[derive(Serialize, Deserialize)]

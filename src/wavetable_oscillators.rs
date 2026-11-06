@@ -13,11 +13,15 @@ pub struct SineOscBank {
     oscillator_bank: Vec<SineOscillator>,
     frequencies: Vec<f32>,
     amplitudes: Vec<f32>,
-    sample_chunk: Vec<f32>,
+    sample_chunk_mixed: Vec<f32>,
+    sample_chunks_ind: Vec<f32>,
+    audio_chunk_size: usize,
+    num_oscillators: usize,
 }
 
 impl SineOscBank {
     pub fn new(
+        num_oscillators: usize,
         frequencies: Vec<f32>,
         amplitudes: Vec<f32>,
         wt_size: usize,
@@ -28,31 +32,45 @@ impl SineOscBank {
             .iter()
             .map(|f| SineOscillator::new(*f, wt_size, sample_rate))
             .collect();
-        let sample_chunk = vec![0.0_f32; audio_chunk_size];
+        let sample_chunk_mixed = vec![0.0_f32; audio_chunk_size];
+        let sample_chunks_ind = vec![0.0_f32; num_oscillators * audio_chunk_size];
 
         Self {
             oscillator_bank,
             frequencies,
             amplitudes,
-            sample_chunk,
+            sample_chunk_mixed,
+            sample_chunks_ind,
+            audio_chunk_size,
+            num_oscillators,
         }
     }
 
-    pub fn next_samples(&mut self) -> Vec<f32> {
-        let samples = self.oscillator_bank.iter_mut()
-            .map(|s| s.next_sample()).collect();
-        samples
-    }
+    pub fn get_sample_chunk(&mut self) -> (&[f32], &[f32]) {
+        self.sample_chunk_mixed.fill(0.0);
 
-    pub fn get_sample_chunk(&mut self) -> &[f32] {
-        self.sample_chunk.fill(0.0);
-
-        for val in self.sample_chunk.iter_mut() {
-            for (i, s) in self.oscillator_bank.iter_mut().enumerate() {
-                *val += s.next_sample() * self.amplitudes[i]
+        // sample_chunks_ind is a flat vector for efficientcy. We index into each oscillator's chunk
+        for (i, c) in self.sample_chunks_ind.chunks_mut(self.audio_chunk_size).enumerate() {
+            // Iterate over each chunk's samples
+            for (t, val) in c.iter_mut().enumerate() {
+                let sample = self.oscillator_bank[i].next_sample() * self.amplitudes[i];
+                // Add sample to oscillator's chunk in vector
+                *val = sample;
+                // Accumulate samples into the mixdown chunk
+                self.sample_chunk_mixed[t] += sample;
             }
         }
-        &self.sample_chunk
+
+        (&self.sample_chunks_ind, &self.sample_chunk_mixed)
+    }
+
+    // One mixed sample of all oscillators, without allocating (safe to call in the audio callback)
+    pub fn next_mixed_sample(&mut self) -> f32 {
+        let mut sample = 0.0_f32;
+        for (i, s) in self.oscillator_bank.iter_mut().enumerate() {
+            sample += s.next_sample() * self.amplitudes[i]
+        }
+        sample
     }
 
 
@@ -68,7 +86,7 @@ impl SineOscBank {
         self.amplitudes = amplitudes;
     }
 
-    pub fn update_state(&mut self, state: &Vec<f32>) {
+    pub fn update_state(&mut self, state: &[f32]) {
         for (i, s) in state.chunks_exact(2).enumerate() {
             let freq = s[0];
             self.oscillator_bank[i].set_frequency(freq);
