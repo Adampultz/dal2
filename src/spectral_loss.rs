@@ -1,6 +1,15 @@
 use crate::config::Config;
 use crate::spectrum::Analysis;
+/// The weighted terms of the latest spectral loss, which add up to it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LossParts {
+    pub wasserstein: f32,
+    pub level: f32,
+    pub mssl: f32,
+}
+
 pub struct SpectralLoss {
+    last_parts: LossParts,
     pub ms_fft_target: Vec<Analysis>,
     pub ms_fft_agent: Vec<Analysis>,
     pub log_mags_instrument: Vec<f32>,
@@ -33,6 +42,7 @@ impl SpectralLoss {
         let normalize_log_mags = config.reward.normalize_log_mags;  
 
         Self {
+            last_parts: LossParts::default(),
             ms_fft_target,
             ms_fft_agent,
             log_mags_instrument,
@@ -78,7 +88,8 @@ impl SpectralLoss {
                 agent_audio_chunk, 
                 &mut self.ms_fft_target[i], 
                 &mut self.ms_fft_agent[i], 
-                self.eps)
+                self.eps,
+                self.config.reward.mssl_normalized)
         };
 
         loss / self.ms_fft_agent.len() as f32
@@ -98,7 +109,16 @@ impl SpectralLoss {
         &self.ms_fft_agent[self.mag_scale_id].get_magnitudes()[1..self.cutoff_bin], 
         self.eps);
 
-        -(rms_loss * self.config.reward.rms_weight + wasserstein * self.config.reward.wasserstein_weight + mssl * self.config.reward.mssl_weight)
+        self.last_parts = LossParts {
+            wasserstein: wasserstein * self.config.reward.wasserstein_weight,
+            level: rms_loss * self.config.reward.rms_weight,
+            mssl: mssl * self.config.reward.mssl_weight,
+        };
+        -(self.last_parts.wasserstein + self.last_parts.level + self.last_parts.mssl)
+    }
+
+    pub fn last_parts(&self) -> LossParts {
+        self.last_parts
     }
 }
 
@@ -136,17 +156,25 @@ pub fn loss_per_scale(
     analysis_target: &mut Analysis,
     analysis_agent: &mut Analysis,
     eps: f32,
+    normalized: bool,
 ) -> f32 {
     let target_mags = analysis_target.get_mag_avg_per_chunk(target_audio_chunk);
     let agent_mags = analysis_agent.get_mag_avg_per_chunk(agent_audio_chunk);
+    let l2_norm = |mags: &[f32]| mags.iter().map(|m| m * m).sum::<f32>().sqrt();
+    let (target_scale, agent_scale) = if normalized {
+        (1.0 / (l2_norm(target_mags) + eps), 1.0 / (l2_norm(agent_mags) + eps))
+    } else {
+        (1.0, 1.0)
+    };
     let mut diff = 0.0_f32;
     let mut t_squared = 0.0_f32;
     let mut log = 0.0_f32;
 
     for (t, a) in target_mags.iter().zip(agent_mags) {
-        diff += (*t - a).powf(2.0);
+        let (t, a) = (t * target_scale, a * agent_scale);
+        diff += (t - a).powf(2.0);
         t_squared += t.powf(2.0);
-        log += ((*t + eps).ln() - (a + eps).ln()).abs();
+        log += ((t + eps).ln() - (a + eps).ln()).abs();
     }
 
     let loss =
@@ -259,3 +287,43 @@ pub fn loss_per_scale(
 //         assert_eq!(first, second);
 //     }
 // }
+
+#[cfg(test)]
+mod normalized_tests {
+    use super::*;
+    use std::f32::consts::TAU;
+
+    fn tone(frequency: f32, amplitude: f32) -> Vec<f32> {
+        (0..8192).map(|n| amplitude * (TAU * frequency * n as f32 / 48000.0).sin()).collect()
+    }
+
+    fn loss(target: &[f32], agent: &[f32], normalized: bool) -> f32 {
+        let config = Config::default();
+        let mut analysis_target = Analysis::new(4096, &config.fft);
+        let mut analysis_agent = Analysis::new(4096, &config.fft);
+        loss_per_scale(target, agent, &mut analysis_target, &mut analysis_agent, config.reward.eps, normalized)
+    }
+
+    #[test]
+    fn normalized_loss_ignores_the_overall_level() {
+        let target = tone(440.0, 0.5);
+        let quiet = tone(440.0, 0.5 * 0.0158); // 36 dB down
+        assert!(loss(&target, &quiet, true) < 0.05, "{}", loss(&target, &quiet, true));
+        assert!(loss(&target, &quiet, false) > 0.9, "{}", loss(&target, &quiet, false));
+    }
+
+    #[test]
+    fn normalized_loss_still_sees_the_shape_of_the_spectrum() {
+        let target = tone(440.0, 0.5);
+        let same_shape = tone(440.0, 0.1);
+        let other_pitch = tone(1100.0, 0.1);
+        assert!(loss(&target, &other_pitch, true) > loss(&target, &same_shape, true) + 0.5);
+    }
+
+    #[test]
+    fn without_normalizing_the_loss_is_what_it_was() {
+        // Spectral convergence of half the amplitude is 0.5, plus a small log term
+        let loss = loss(&tone(440.0, 0.5), &tone(440.0, 0.25), false);
+        assert!(loss > 0.5 && loss < 0.6, "{loss}");
+    }
+}

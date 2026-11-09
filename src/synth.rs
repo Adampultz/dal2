@@ -1,3 +1,4 @@
+use crate::audio_backend::AudioChunks;
 use crate::config::Config;
 use crate::wavetable_oscillators::SineOscBank;
 
@@ -5,6 +6,13 @@ use crate::wavetable_oscillators::SineOscBank;
 // (no heap allocation or deallocation inside the audio callback)
 pub const MAX_OSCILLATORS: usize = 16;
 pub const MAX_STATE_LEN: usize = MAX_OSCILLATORS * 2;
+
+// One real-time recording frame: both mixes, then one sample per oscillator or string.
+// Fixed size for the same reason as above; only the first k string slots are used
+pub const TARGET_SLOT: usize = 0;
+pub const INSTRUMENT_SLOT: usize = 1;
+pub const FIRST_STRING_SLOT: usize = 2;
+pub type AudioFrame = [f32; FIRST_STRING_SLOT + MAX_OSCILLATORS];
 
 /// New `[freq_0, amp_0, freq_1, amp_1, ...]` states for target and instrument,
 /// sent from the environment to the audio thread once per step.
@@ -27,7 +35,7 @@ impl SynthMessage {
 /// Owns the oscillator banks for target and instrument and turns states into audio.
 /// Headless: `render_chunks` produces one analysis chunk per step, on demand.
 /// Real time: lives inside the cpal output callback; `next_frame` produces one
-/// `[target, instrument]` frame per sample and glides towards new states.
+/// `AudioFrame` per sample and glides towards new states.
 pub struct Synth {
     target: SineOscBank,
     instrument: SineOscBank,
@@ -78,16 +86,27 @@ impl Synth {
 
     /// Headless mode: jump to the given states and synthesize one analysis chunk
     /// (`audio_chunk_size` samples) for target and instrument.
-    pub fn render_chunks(&mut self, target_state: &[f32], instrument_state: &[f32]) -> (&[f32], &[f32]) {
+    pub fn render_chunks(&mut self, target_state: &[f32], instrument_state: &[f32]) -> AudioChunks<'_> {
         self.target.update_state(target_state);
         self.instrument.update_state(instrument_state);
-        let (_target_chunk_ind, target_chunk_mixed) = self.target.get_sample_chunk();
-        let (_instrument_chunk_ind, instrument_chunk_mixed) = self.instrument.get_sample_chunk();
-        (target_chunk_mixed, instrument_chunk_mixed)
+        let (_target_chunk_ind, target_mix) = self.target.get_sample_chunk();
+        let (instrument_strings, instrument_mix) = self.instrument.get_sample_chunk();
+        AudioChunks {
+            target_mix,
+            instrument_mix,
+            instrument_strings,
+        }
     }
 
-    /// Real-time mode: one stereo frame `[target, instrument]`. Must not allocate or block.
-    pub fn next_frame(&mut self) -> [f32; 2] {
+    /// Real strings: only the target is synthesized. Returns one analysis chunk of it.
+    pub fn render_target_chunk(&mut self, target_state: &[f32]) -> &[f32] {
+        self.target.update_state(target_state);
+        self.target.get_sample_chunk().1
+    }
+
+    /// Real-time mode: one frame of both mixes and the instrument's oscillators.
+    /// Must not allocate or block.
+    pub fn next_frame(&mut self) -> AudioFrame {
         // Take the newest state message, if any arrived since the last frame
         let mut newest = None;
         if let Some(rx) = self.param_rx.as_mut() {
@@ -103,7 +122,10 @@ impl Synth {
             self.advance_glide();
         }
 
-        [self.target.next_mixed_sample(), self.instrument.next_mixed_sample()]
+        let mut frame: AudioFrame = [0.0; FIRST_STRING_SLOT + MAX_OSCILLATORS];
+        frame[TARGET_SLOT] = self.target.next_mixed_sample();
+        frame[INSTRUMENT_SLOT] = self.instrument.next_samples(&mut frame[FIRST_STRING_SLOT..]);
+        frame
     }
 
     // Glide over `glide_ms`: frequencies move geometrically (constant speed in octaves),

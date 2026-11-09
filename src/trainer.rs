@@ -1,10 +1,11 @@
 use candle_core::Device;
 use candle_core::backprop::GradStore;
 use candle_core::{Result, Tensor, DType};
-use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap};
+use candle_nn::{ParamsAdamW, VarBuilder, VarMap};
+use crate::optim::ResumableAdamW;
 use crate::config::LrSchedule;
 use crate::logger::MainLog;
-use crate::nn::{ValueNet, PolicyNet};
+use crate::nn::{GateTerms, ValueNet, PolicyNet};
 use crate::rollout_buffer::RolloutBuffer;
 use crate::config::{Config, DeviceChoice, PpoConfig}; 
 use crate::env::EnvHandler;
@@ -15,8 +16,8 @@ pub struct Trainer {
     policy_net: PolicyNet,
     value_map: VarMap,
     policy_map: VarMap,
-    value_optimizer: AdamW,
-    policy_optimizer: AdamW,
+    value_optimizer: ResumableAdamW,
+    policy_optimizer: ResumableAdamW,
     device: Device,
     update_steps: usize,
     random_generator: StdRng,
@@ -24,6 +25,15 @@ pub struct Trainer {
     last_kl_divergence_mean: f32,
     entropy_per_dim: f32,
     adaptive_entropy: f32,
+}
+
+/// What the trainer has adapted during training, apart from the networks.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TrainerState {
+    pub actor_lr: f64,
+    pub last_kl_divergence_mean: f32,
+    pub entropy_per_dim: f32,
+    pub entropy_coeff: f32,
 }
 
 pub struct UpdateStats {
@@ -58,11 +68,11 @@ impl Trainer {
         let value_map_builder = VarBuilder::from_varmap(&value_map, DType::F32, &device);
         let policy_map_builder = VarBuilder::from_varmap(&policy_map, DType::F32, &device);
         let value_net = ValueNet::new(config.nn.clone(), num_inputs, 1, value_map_builder)?;
-        let policy_net = PolicyNet::new(config.nn, num_inputs, num_outputs, policy_map_builder)?;
+        let policy_net = PolicyNet::new(config.nn.clone(), num_inputs, num_outputs, config.ppo.gate_open_share, policy_map_builder)?;
         let val_optimizer_params = ParamsAdamW {lr: critic_lr, weight_decay: 0.0, ..Default::default()};
         let pol_optimizer_params = ParamsAdamW {lr: actor_lr, weight_decay: 0.0, ..Default::default()};
-        let mut value_optimizer = AdamW::new(value_map.all_vars(), val_optimizer_params)?;
-        let mut policy_optimizer = AdamW::new(policy_map.all_vars(), pol_optimizer_params)?;  
+        let mut value_optimizer = ResumableAdamW::new(&value_map, val_optimizer_params)?;
+        let mut policy_optimizer = ResumableAdamW::new(&policy_map, pol_optimizer_params)?;
         let update_steps = config.ppo.total_timesteps / config.ppo.rollout_steps;
         let actor_lr_current = config.ppo.actor_learning_rate;
         value_optimizer.set_learning_rate(critic_lr);
@@ -90,6 +100,62 @@ impl Trainer {
             // Start from the fixed per-oscillator setting used so far (entropy_coeff / k)
             adaptive_entropy: config.ppo.entropy_coeff / config.env.k as f32,
         })
+    }
+
+    pub fn state(&self) -> TrainerState {
+        TrainerState {
+            actor_lr: self.actor_lr_current,
+            last_kl_divergence_mean: self.last_kl_divergence_mean,
+            entropy_per_dim: self.entropy_per_dim,
+            entropy_coeff: self.adaptive_entropy,
+        }
+    }
+
+    pub fn save_networks(&self, folder: &std::path::Path) -> anyhow::Result<()> {
+        self.policy_map.save(folder.join("policy.safetensors"))?;
+        self.value_map.save(folder.join("value.safetensors"))?;
+        self.policy_optimizer.save_state(&folder.join("policy_optimizer.safetensors"))?;
+        self.value_optimizer.save_state(&folder.join("value_optimizer.safetensors"))?;
+        Ok(())
+    }
+
+    /// Carries on from a saved point. Returns false if the checkpoint has no optimizer state,
+    /// because it's from before that was saved, so the optimizers start fresh.
+    pub fn load_checkpoint(&mut self, folder: &std::path::Path, state: &TrainerState) -> anyhow::Result<bool> {
+        self.policy_map.load(folder.join("policy.safetensors"))?;
+        self.value_map.load(folder.join("value.safetensors"))?;
+        let (policy_state, value_state) = (folder.join("policy_optimizer.safetensors"), folder.join("value_optimizer.safetensors"));
+        let has_optimizer_state = policy_state.exists() && value_state.exists();
+        if has_optimizer_state {
+            self.policy_optimizer.load_state(&policy_state, &self.device)?;
+            self.value_optimizer.load_state(&value_state, &self.device)?;
+        }
+        self.actor_lr_current = state.actor_lr;
+        self.last_kl_divergence_mean = state.last_kl_divergence_mean;
+        self.entropy_per_dim = state.entropy_per_dim;
+        self.adaptive_entropy = state.entropy_coeff;
+        self.policy_optimizer.set_learning_rate(state.actor_lr);
+        Ok(has_optimizer_state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_state_for_test(&mut self, actor_lr: f64, kl: f32, entropy_per_dim: f32, entropy_coeff: f32) {
+        self.actor_lr_current = actor_lr;
+        self.last_kl_divergence_mean = kl;
+        self.entropy_per_dim = entropy_per_dim;
+        self.adaptive_entropy = entropy_coeff;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn networks_match_for_test(&self, other: &Trainer) -> bool {
+        let same = |a: &VarMap, b: &VarMap| {
+            let (a, b) = (a.data().lock().unwrap(), b.data().lock().unwrap());
+            a.len() == b.len() && a.iter().all(|(name, var)| {
+                let (x, y) = (var.as_tensor().flatten_all().unwrap(), b[name].as_tensor().flatten_all().unwrap());
+                x.to_vec1::<f32>().unwrap() == y.to_vec1::<f32>().unwrap()
+            })
+        };
+        same(&self.policy_map, &other.policy_map) && same(&self.value_map, &other.value_map)
     }
 
     pub fn get_device(&self) -> Device {
@@ -122,11 +188,11 @@ impl Trainer {
                 LrSchedule::Linear => config.ppo.actor_learning_rate * run_fraction,
                 LrSchedule::KlAdaptive => adaptive_lr(self.actor_lr_current, self.last_kl_divergence_mean, config.ppo.target_kl),
             };
-        let mut critic_lr_current = config.ppo.critic_learning_rate * run_fraction;
+        // Constant: the critic must keep following a changing instrument, so its rate can't depend on a run length
+        let critic_lr_current = config.ppo.critic_learning_rate;
         if let Some(lr_min_clamp) = config.ppo.lr_min_ratio {
             if config.ppo.lr_schedule == LrSchedule::Linear{
             self.actor_lr_current = self.actor_lr_current.clamp(config.ppo.actor_learning_rate * lr_min_clamp, config.ppo.actor_learning_rate);}
-            critic_lr_current = critic_lr_current.clamp(config.ppo.critic_learning_rate * lr_min_clamp, config.ppo.critic_learning_rate); 
         }
         self.policy_optimizer.set_learning_rate(self.actor_lr_current);
         self.value_optimizer.set_learning_rate(critic_lr_current);
@@ -146,7 +212,7 @@ impl Trainer {
                     advantages = normalize_advantages(&advantages)?};
                 let returns = rollout_tensors.returns.index_select(&index_tensor, 0)?;
                 let critic_value = self.value_net.forward(&obs)?;
-                let gate_entropy = self.policy_net.entropy(&obs)?;
+                let gate_terms = self.policy_net.gate_terms(&obs, config.ppo.gate_open_share)?;
                 let log_prob_new = self.policy_net.log_prob(&obs, &actions, &gates)?;
                 let policy_samples= self.policy_net.sample(&obs)?;
                 let (kl_estimate, kl_clip) = kl_stats(&log_prob_new, &log_probs, config.ppo.clip_epsilon)?;
@@ -160,7 +226,7 @@ impl Trainer {
                     self.adaptive_entropy,
                     config.ppo.gate_entropy_coeff,
                     &policy_samples.log_prob,
-                    &gate_entropy)?;
+                    &gate_terms)?;
                 let mut grad = loss.combined_loss.backward()?;
                 // Get the summed absolute value of the gradients
                 let value_grad_norm = gradient_norm(&mut grad, &self.value_map)?;
@@ -352,13 +418,14 @@ pub fn combined_loss(
     entropy_coeff: f32,
     gate_entropy_coeff: f32,
     sample_log_prob: &Tensor,
-    gate_entropy: &Tensor,
+    gate_terms: &GateTerms,
     ) ->Result<LossStats> {
     let value_loss = value_loss(current_values, returns)?;
     let value_loss_scaled = (&value_loss * value_coeff as f64)?; 
-    let entropy_gate = gate_entropy.mean_all()?;
+    let entropy_gate = gate_terms.entropy.mean_all()?;
+    let gate_bonus = gate_terms.bonus.mean_all()?;
     let entropy_cont = entropy_bonus(sample_log_prob)?;
-    let entropy_bonus_scaled = (&entropy_cont * entropy_coeff as f64)?.broadcast_add(&(&entropy_gate * gate_entropy_coeff as f64)?)?;
+    let entropy_bonus_scaled = (&entropy_cont * entropy_coeff as f64)?.broadcast_add(&(&gate_bonus * gate_entropy_coeff as f64)?)?;
     let clipped_surrogate_loss = clipped_surrogate_loss(log_prob_new, log_prob_old, advantages, clip_epsilon)?;
     let surrogate_val_loss_combined = clipped_surrogate_loss.broadcast_add(&value_loss_scaled)?;
     let total_loss = surrogate_val_loss_combined.broadcast_sub(&entropy_bonus_scaled)?;

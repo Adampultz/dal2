@@ -10,6 +10,8 @@ fn main() -> anyhow::Result<()> {
     let gain: Option<f32> = args.get(2).and_then(|s| s.parse().ok());
 
     let mut config = Config::default();
+    // This compares real time with headless, so both have to get the same target and starts
+    config.random_seed = Some(214);
     if let Some(gain) = gain {
         config.audio.output_gain = gain;
     }
@@ -23,7 +25,7 @@ fn main() -> anyhow::Result<()> {
     realtime_env.reset()?;
     headless_env.reset()?;
 
-    let num_params = config.env.k * 2;
+    let num_params = realtime_env.get_action_len();
     // Every gate open, every parameter up by half the maximum step
     let action = vec![0.5_f32; num_params];
     let gates = vec![1.0_f32; num_params];

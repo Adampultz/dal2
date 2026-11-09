@@ -90,6 +90,7 @@ fn try_plot_log(path: &String) -> PlotResult {
             LogEntry::Config(c) => config = Some(c),
             LogEntry::Episode(e) => episode_lines.push(e),
             LogEntry::RollOut(r) => rollout_lines.push(r),
+            LogEntry::Step(_) | LogEntry::Reset(_) | LogEntry::Target(_) => {}
         }
     }
 
@@ -130,7 +131,7 @@ fn plot_rollouts(out: &str, config: &Config, rollouts: &[RolloutLogger]) -> Plot
     let x: Vec<f64> = (1..=rollouts.len()).map(|i| i as f64 * rollout_steps).collect();
     let col = |f: &dyn Fn(&RolloutLogger) -> f64| -> Vec<f64> { rollouts.iter().map(f).collect() };
 
-    let num_panels = 11;
+    let num_panels = 12;
     let height = HEADER_HEIGHT + num_panels * PANEL_HEIGHT;
     let root = SVGBackend::new(out, (WIDTH, height)).into_drawing_area();
     root.fill(&WHITE)?;
@@ -142,6 +143,14 @@ fn plot_rollouts(out: &str, config: &Config, rollouts: &[RolloutLogger]) -> Plot
     line_panel(&panels[1], "Critic loss (log)", &x, &[("value loss", col(&|r| r.value_loss as f64))], true, None)?;
     line_panel(
         &panels[2],
+        "Critic explained variance (clipped at -1)",
+        &x,
+        &[("explained variance", col(&|r| (r.explained_variance as f64).max(-1.0)))],
+        false,
+        Some((-1.0, 1.0)),
+    )?;
+    line_panel(
+        &panels[3],
         "Entropy",
         &x,
         &[
@@ -152,7 +161,7 @@ fn plot_rollouts(out: &str, config: &Config, rollouts: &[RolloutLogger]) -> Plot
         None,
     )?;
     line_panel(
-        &panels[3],
+        &panels[4],
         "Gradient norms before clipping (log)",
         &x,
         &[
@@ -163,7 +172,7 @@ fn plot_rollouts(out: &str, config: &Config, rollouts: &[RolloutLogger]) -> Plot
         None,
     )?;
     line_panel(
-        &panels[4],
+        &panels[5],
         "Open-gate share",
         &x,
         &[
@@ -174,7 +183,7 @@ fn plot_rollouts(out: &str, config: &Config, rollouts: &[RolloutLogger]) -> Plot
         Some((0.0, 1.0)),
     )?;
     line_panel(
-        &panels[5],
+        &panels[6],
         "Edges: mean overshoot per step (octaves)",
         &x,
         &[
@@ -185,18 +194,18 @@ fn plot_rollouts(out: &str, config: &Config, rollouts: &[RolloutLogger]) -> Plot
         None,
     )?;
     line_panel(
-        &panels[6],
+        &panels[7],
         "Learning rate",
         &x,
         &[("actor", col(&|r| r.actor_lr)), ("critic", col(&|r| r.critic_lr))],
         true,
         None,
     )?;
-    line_panel(&panels[7], "Mean KL divergence", &x, &[("kl div", col(&|r| r.kl_divergence_mean as f64))], false, None)?;
-    line_panel(&panels[8], "Mean KL divergence clip ratio", &x, &[("kl div kl_div_clip_frac_mean", col(&|r| r.kl_div_clip_frac_mean as f64))], false, None)?;
+    line_panel(&panels[8], "Mean KL divergence", &x, &[("kl div", col(&|r| r.kl_divergence_mean as f64))], false, None)?;
+    line_panel(&panels[9], "Mean KL divergence clip ratio", &x, &[("kl div kl_div_clip_frac_mean", col(&|r| r.kl_div_clip_frac_mean as f64))], false, None)?;
     let target_entropy = config.ppo.target_entropy_per_dim as f64;
     line_panel(
-        &panels[9],
+        &panels[10],
         "Continuous entropy per open dimension",
         &x,
         &[
@@ -206,7 +215,7 @@ fn plot_rollouts(out: &str, config: &Config, rollouts: &[RolloutLogger]) -> Plot
         false,
         None,
     )?;
-    line_panel(&panels[10], "Entropy coefficient (log)", &x, &[("coefficient", col(&|r| r.entropy_coeff as f64))], true, None)?;
+    line_panel(&panels[11], "Entropy coefficient (log)", &x, &[("coefficient", col(&|r| r.entropy_coeff as f64))], true, None)?;
     root.present()?;
     Ok(())
 }

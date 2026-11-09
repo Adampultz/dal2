@@ -73,6 +73,17 @@ impl SineOscBank {
         sample
     }
 
+    // One sample per oscillator written into `samples`, returning their mix, without
+    // allocating (safe to call in the audio callback)
+    pub fn next_samples(&mut self, samples: &mut [f32]) -> f32 {
+        let mut mix = 0.0_f32;
+        for (i, s) in self.oscillator_bank.iter_mut().enumerate() {
+            let sample = s.next_sample() * self.amplitudes[i];
+            samples[i] = sample;
+            mix += sample;
+        }
+        mix
+    }
 
     pub fn set_frequencies(&mut self, frequencies: &Vec<f32>) {
         for (i, f) in frequencies.iter().enumerate() {
