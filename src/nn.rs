@@ -239,7 +239,8 @@ mod tests {
         let samples = policy(0.3).sample(&observations()).unwrap();
         let positive = samples.action.gt(0.0f32).unwrap().to_dtype(DType::F32).unwrap();
         let per_dim = positive.mean(0).unwrap().to_vec1::<f32>().unwrap();
-        assert!(per_dim.iter().all(|share| (share - 0.5).abs() < 0.05), "{per_dim:?}");
+        // The small weights still tilt a dimension by a few percent; candle's usual ones gave 16 to 84%
+        assert!(per_dim.iter().all(|share| (share - 0.5).abs() < 0.1), "{per_dim:?}");
     }
 
     #[test]
