@@ -104,7 +104,8 @@ impl RealTimeAudio {
 const REOPEN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Real strings: the instrument comes from the pickups. The target is synthesized, or with a
-/// live target recorded from SuperCollider's training audio on the same input device. The motors have already moved by the time `render` is called, so it only waits for the
+/// live target recorded from SuperCollider's training audio on the same input device. 
+/// The motors have already moved by the time `render` is called, so it only waits for the
 /// strings to settle before listening. Nothing here plays through the sound card.
 /// If the audio stops arriving, the instrument counts as silent until it's back, and the
 /// input is opened again now and then in case the interface went away and came back.
