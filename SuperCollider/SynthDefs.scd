@@ -16,7 +16,7 @@
 				live_input,
 
 				// Mode 1: Buffer playback
-				PlayBuf.ar(1, buf, loop: 1) * 0.5,
+				PlayBuf.ar(1, buf, loop: 1),
 
 				// Mode 2: Harmonic sine spectrum
 				Mix((~num_strings.collect{|i| SinOsc.ar(~sine_spectrum[i], 0,
