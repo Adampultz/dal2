@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::logger::ResetLogger;
 use crate::env::InstrumentMeasurements;
-use crate::motors::MotorController;
+use crate::motors::{MotorController, MoveOutcome};
 use crate::tuners::{HomeDetail, HomeOutcome, TunerEvent, TunerMove, Tuners};
 use anyhow::{Context, Result, bail, ensure};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
@@ -193,15 +193,21 @@ impl StringRig {
         let strings: Vec<usize> = (0..self.num_strings).filter(|string| !self.out_of_use[*string]).collect();
         let homed = self.tuners.home(&strings);
         let mut ready = Vec::with_capacity(strings.len());
+        let mut jammed = Vec::new();
         let mut outcomes = vec!["out of use".to_string(); self.num_strings];
         for result in self.unless_stopped(homed)? {
             outcomes[result.string] = home_outcome_text(result.outcome).to_string();
             if result.outcome == HomeOutcome::Homed {
                 self.home_failures[result.string] = 0;
                 ready.push(result.string);
+            } else if result.outcome == HomeOutcome::Jammed {
+                jammed.push(result.string);
             } else {
                 self.note_home_failure(result.string, result.outcome);
             }
+        }
+        if !jammed.is_empty() {
+            ready.extend(self.free_jammed(&jammed, &mut outcomes)?);
         }
         ensure!(
             !self.out_of_use.iter().all(|gone| *gone),
@@ -378,6 +384,50 @@ impl StringRig {
                 }
             }
         }
+    }
+
+    // A jammed string is often only stiff, not stuck: it backs off and homes again. If it
+    // jams on either, it still goes to its random start, from the steps counted since homing
+    // found the stop. Returns the strings that can go to their starts.
+    fn free_jammed(&mut self, jammed: &[usize], outcomes: &mut [String]) -> Result<Vec<usize>> {
+        let backed_off = self.tuners.back_off_jammed(jammed);
+        let backed_off = self.unless_stopped(backed_off)?;
+        let (rehome, mut counted): (Vec<usize>, Vec<usize>) = jammed.iter()
+            .partition(|string| backed_off.contains(&(**string, MoveOutcome::Completed)));
+
+        let mut ready = Vec::with_capacity(jammed.len());
+        if !rehome.is_empty() {
+            let homed = self.tuners.home(&rehome);
+            for result in self.unless_stopped(homed)? {
+                let string = result.string;
+                match result.outcome {
+                    HomeOutcome::Homed => {
+                        self.home_failures[string] = 0;
+                        outcomes[string] = "homed 2nd".to_string();
+                        self.motor_events.push(format!("String {string} jammed, backed off and homed on the second try"));
+                        ready.push(string);
+                    }
+                    HomeOutcome::Jammed => counted.push(string),
+                    outcome => {
+                        outcomes[string] = home_outcome_text(outcome).to_string();
+                        self.note_home_failure(string, outcome);
+                    }
+                }
+            }
+        }
+
+        for string in counted {
+            if self.tuners.trust_jam_guess(string) {
+                outcomes[string] = "JAMMED, counted".to_string();
+                self.motor_events.push(format!(
+                    "String {string} jammed again, so it goes to its start from the steps counted since the stop. That position is unchecked until the next physical reset"
+                ));
+                ready.push(string);
+            } else {
+                self.note_home_failure(string, HomeOutcome::Jammed);
+            }
+        }
+        Ok(ready)
     }
 
     // A false stall or a jam can clear, so those are always tried again. A StallGuard that never
@@ -714,6 +764,51 @@ mod tests {
         assert!(report.expected[1].is_some(), "{report:?}");
         assert_eq!(report.start_positions[0], None);
         assert!(report.motor_events.iter().any(|event| event.contains("String 0 couldn't be homed")), "{report:?}");
+    }
+
+    // String 0 starts 3000 steps from its stop. The simulated false stalls make it stiff: the
+    // first one stands in for the stop, then each one stops the next move after that many steps.
+    fn reset_with_stalls(stalls: Vec<i64>) -> (Rig, ResetLogger) {
+        let mut rig = build_rig(test_config(false));
+        rig.board.lock().unwrap().get_mut(&1).unwrap().false_stalls = stalls;
+        rig.env.reset().unwrap();
+        let report = rig.env.take_reset_report(0).unwrap();
+        (rig, report)
+    }
+
+    fn assert_at_its_start(rig: &Rig, report: &ResetLogger) {
+        let position = report.start_positions[0].expect("it has a position");
+        assert_eq!(position as i64, rig.board.lock().unwrap()[&1].true_position, "{report:?}");
+        // Mid-travel 4250, then 2000 tighter to 1000 slacker
+        assert!((2250.0..=5250.0).contains(&position), "{report:?}");
+    }
+
+    #[test]
+    fn a_jammed_string_that_backs_off_freely_is_homed_again() {
+        // Leaving the stop stalls twice, 550 steps out: jammed. Backing off then runs freely.
+        let (rig, report) = reset_with_stalls(vec![3050, 300, 250]);
+        assert_eq!(report.outcomes, vec!["homed 2nd", "homed"]);
+        let moves = moves_made(&rig);
+        assert!(moves.contains(&(false, 2000, true)), "backed off 2000 steps with StallGuard on: {moves:?}");
+        assert_at_its_start(&rig, &report);
+        assert!(report.motor_events.iter().any(|event| event.contains("homed on the second try")), "{report:?}");
+    }
+
+    #[test]
+    fn a_string_that_jams_while_backing_off_goes_to_its_start_by_counting() {
+        let (rig, report) = reset_with_stalls(vec![3050, 300, 250, 1000]);
+        assert_eq!(report.outcomes[0], "JAMMED, counted");
+        // Counted from the stop: 300 + 250 + 1000, which is where the simulated string really is
+        assert_at_its_start(&rig, &report);
+        assert!(report.motor_events.iter().any(|event| event.contains("String 0 jammed again")), "{report:?}");
+    }
+
+    #[test]
+    fn a_string_that_jams_on_its_second_homing_goes_to_its_start_by_counting() {
+        // Backs off freely, then the second homing finds the stop and jams leaving it again
+        let (rig, report) = reset_with_stalls(vec![3050, 300, 250, 2600, 300, 250]);
+        assert_eq!(report.outcomes[0], "JAMMED, counted");
+        assert_at_its_start(&rig, &report);
     }
 
     #[test]
