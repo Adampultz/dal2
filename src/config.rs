@@ -73,23 +73,24 @@ pub struct EnvironmentConfig {
     pub amp_pct_ceiling: f32,  // max |fractional| change per step, e.g. 0.05 = 5%
     pub step_ms: usize,
     pub glide_ms: usize,
-    pub episode_horizon: usize,
-    pub obs_mag_scale_id: usize,
+    pub episode_horizon: usize, // Number of steps in an episode
+    pub obs_mag_scale_id: usize, // The index of the scale in multiscale spectral analysis to be used for magnitude analysis for other processes (for example peak analysis)
 }
 
 #[derive(Debug, Clone,Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RewardConfig {
-    pub eps: f32,
+    pub eps: f32, // For avoing divisions by 0.0
     pub normalize_log_mags: bool,
+    /// Weights should sum to 1.0
     pub wasserstein_weight: f32,
     pub rms_weight: f32,
     pub strings_rms_weight: f32, // replaces rms_weight on the strings, whose overall level the agent doesn't control
     pub mssl_weight: f32,
     pub mssl_normalized: bool, // compare the spectra's shapes only, whatever their overall levels. Always on for the strings
-    pub movement_penalty: f32,
-    pub boundary_penalty: f32,
-    pub margin_overshoot_penalty: f32,
+    pub movement_penalty: f32, 
+    pub boundary_penalty: f32, // Penalty for moving a motor too close to its cw or ccw extreme
+    pub margin_overshoot_penalty: f32, 
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -119,7 +120,7 @@ pub struct MotorConfig {
     pub current_ma: u32,               // RMS motor current
     pub stallguard_threshold: u32,     // a stall is a mean SG_RESULT below this
     pub stallguard_warnings: u32,      // consecutive low readings before stopping
-    pub idle_powerdown: bool,
+    pub idle_powerdown: bool,          // If true (default), motors shut off their holding current when idle.
     pub max_moving_per_board: usize,   // further moves on a board wait for a free slot
     pub min_start_gap_secs: f32,       // minimum time between move starts on a board, so ramps don't overlap
     pub long_move_start_gap_secs: f32, // homing and start positions: the wait between long moves starting, on either board
@@ -131,6 +132,8 @@ pub struct MotorConfig {
     pub ccw_safety_margin: u32,        // keep-out distance from the slack end, in full steps
     pub home_escape_steps: u32,        // how far homing backs off the stop; also where CCW moves keep StallGuard on
     pub home_tolerance_steps: u32,     // how closely a second stall must agree with the first
+    pub jam_back_off_steps: u32,       // at a physical reset, how far a jammed string backs off before homing again
+    pub release_steps: u32,            // position_motors' 'release': how far each motor turns CCW from home, to take the strings off
     pub lost_travel_steps: u32,        // how far training may move a string whose position is unknown, either way
     pub home_every_episodes: usize,    // physical reset interval; 0 = only at startup and after faults
     pub min_move_steps: u32,           // the smallest move per step when a string's gate is open, in full steps
@@ -285,7 +288,7 @@ impl Default for Config {
             },
 
             motors: MotorConfig {
-                ports: vec!["/dev/cu.usbserial-0001".to_string(), "/dev/cu.usbserial-2".to_string()],
+                ports: vec!["/dev/cu.usbserial-0001".to_string(), "/dev/cu.usbserial-3".to_string()],
                 baud_rate: 115200,
                 speed: 200,
                 acceleration: 400,
@@ -304,6 +307,8 @@ impl Default for Config {
                 ccw_safety_margin: 200,
                 home_escape_steps: 400,
                 home_tolerance_steps: 150,
+                jam_back_off_steps: 2000,
+                release_steps: 21000,
                 lost_travel_steps: 1000,
                 home_every_episodes: 4,
                 min_move_steps: 20,
