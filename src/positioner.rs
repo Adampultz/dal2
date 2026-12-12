@@ -19,6 +19,8 @@ Motors are numbered from 0. Board 1 runs 0, 2, 4, 6 and board 2 runs 1, 3, 5, 7.
   <motors> home              Find the CW stop, check it, and back off
   <motors> center            Go to mid-travel (needs a known position)
   <motors> test              Move out and back, and check the boards report it correctly
+  <motors> release           Home, then turn CCW far past the soft limits, to take the strings
+                             off. A motor that can't be homed doesn't turn
   random                     Home all, then go to random start positions, as training does.
                              A motor that can't be homed is left where it is
   <motors> stop              Stop one motor or all of them
@@ -46,6 +48,7 @@ pub enum Command {
     Home(Target),
     Center(Target),
     Test(Target),
+    Release(Target),
     Random,
     Stop(Target),
     Speed(u32),
@@ -117,6 +120,7 @@ pub fn parse_command(line: &str) -> Result<Option<Command>, String> {
         "home" => Ok(Some(Command::Home(chosen))),
         "center" | "centre" => Ok(Some(Command::Center(chosen))),
         "test" => Ok(Some(Command::Test(chosen))),
+        "release" => Ok(Some(Command::Release(chosen))),
         "random" => no_target(Command::Random),
         "stop" => Ok(Some(Command::Stop(chosen))),
         "speed" => {
@@ -145,6 +149,7 @@ pub struct Positioner<M: MoveRunner = MotorController> {
     tuners: Tuners<M>,
     start_extents: Vec<(u32, u32)>,
     home_escape_steps: f32,
+    release_steps: u32,
     rng: StdRng,
 }
 
@@ -159,6 +164,7 @@ impl<M: MoveRunner> Positioner<M> {
             tuners,
             start_extents: config.motors.start_extents.iter().copied().take(num_strings).collect(),
             home_escape_steps: config.motors.home_escape_steps as f32,
+            release_steps: config.motors.release_steps,
             rng,
         }
     }
@@ -173,6 +179,7 @@ impl<M: MoveRunner> Positioner<M> {
             tuners: self.tuners.fork(controller),
             start_extents: self.start_extents.clone(),
             home_escape_steps: self.home_escape_steps,
+            release_steps: self.release_steps,
             rng: StdRng::seed_from_u64(self.rng.random()),
         }
     }
@@ -190,7 +197,8 @@ impl<M: MoveRunner> Positioner<M> {
             | Command::Limits(target)
             | Command::Home(target)
             | Command::Center(target)
-            | Command::Test(target) => self.motors(target),
+            | Command::Test(target)
+            | Command::Release(target) => self.motors(target),
             Command::Random => Ok((0..self.tuners.num_strings()).collect()),
             _ => Ok(Vec::new()),
         }
@@ -298,6 +306,42 @@ impl<M: MoveRunner> Positioner<M> {
                 // One at a time, so a problem can be pinned on one motor
                 for motor in motors {
                     let _ = writeln!(text, "Motor {motor}: {}", self.test_motor(motor)?);
+                }
+            }
+            Command::Release(target) => {
+                let motors = match self.motors(target) {
+                    Ok(motors) => motors,
+                    Err(message) => return Ok(Err(message)),
+                };
+                // Counted from home, so a motor that can't be homed has nothing to count from
+                let mut homed = Vec::with_capacity(motors.len());
+                for result in self.tuners.home(&motors)? {
+                    if result.outcome == HomeOutcome::Homed {
+                        homed.push(result.string);
+                    } else {
+                        let _ = writeln!(text, "Motor {}: {}. Not released", result.string, home_text(result.outcome));
+                    }
+                }
+                // Past the soft limits, so forced. StallGuard off: there's no stop that way, and
+                // a false trip would leave the string half wound off
+                let moves: Vec<ManualMove> = homed.iter().map(|string| ManualMove {
+                    string: *string,
+                    direction: Direction::Ccw,
+                    full_steps: self.release_steps,
+                    force: true,
+                    stallguard_ccw: false,
+                }).collect();
+                for result in self.tuners.move_manually(&moves)? {
+                    let _ = write!(text, "Motor {}: ", result.string);
+                    if result.outcome == MoveOutcome::Completed {
+                        text.push_str("released");
+                    } else {
+                        text.push_str(outcome_text(result.outcome));
+                    }
+                    if let Some(moved) = result.moved {
+                        let _ = write!(text, ", moved {moved:.0} steps");
+                    }
+                    let _ = writeln!(text, ", {}", position_text(result.position));
                 }
             }
             Command::Random => {
@@ -452,6 +496,8 @@ mod tests {
         assert_eq!(parse("centre"), Command::Center(Target::All));
         assert_eq!(parse("4 test"), Command::Test(Target::One(4)));
         assert_eq!(parse("random"), Command::Random);
+        assert_eq!(parse("release"), Command::Release(Target::All));
+        assert_eq!(parse("6 release"), Command::Release(Target::One(6)));
         assert_eq!(parse("stop"), Command::Stop(Target::All));
         assert_eq!(parse("1 stop"), Command::Stop(Target::One(1)));
         assert_eq!(parse("speed 150"), Command::Speed(150));
@@ -622,6 +668,49 @@ mod tests {
         assert!(text.contains("Motor 0: ") && text.contains("Leaving it where it is"), "{text}");
         assert!(text.contains("Motor 1: position"), "{text}");
         assert!(!text.contains("Motor 0: position"), "{text}");
+    }
+
+    #[test]
+    fn release_homes_then_turns_far_past_the_soft_limit() {
+        let mut rig = rig(3000);
+        let text = rig.say("release");
+        assert!(text.contains("Motor 0: released, moved 45000 steps, position 45400"), "{text}");
+        assert!(text.contains("Motor 1: released"), "{text}");
+        // From the home position, 400 steps off the stop, with StallGuard off
+        assert_eq!(rig.true_position(), 400 + 45000);
+        assert_eq!(*rig.board.lock().unwrap()[&1].moves.last().unwrap(), (false, 45000, false));
+    }
+
+    #[test]
+    fn homing_after_a_release_comes_all_the_way_back() {
+        let mut rig = rig(3000);
+        rig.say("0 release");
+        let text = rig.say("0 home");
+        assert!(text.contains("Motor 0: homed, position 400"), "{text}");
+        assert_eq!(rig.true_position(), 400);
+        // It searched from where it was, plus the usual margin: escape 400 and twice the tolerance 150
+        let reach = rig.board.lock().unwrap()[&1].moves.iter().find(|(is_cw, steps, _)| *is_cw && *steps > 40000).unwrap().1;
+        assert_eq!(reach, 45400 + 400 + 300);
+    }
+
+    #[test]
+    fn a_release_stopped_part_way_still_homes() {
+        let mut rig = rig(3000);
+        rig.say("0 home");
+        // As if stopped part way: forced out past the travel
+        rig.say("0 ccw 20000 force nosg");
+        assert!(rig.say("0 home").contains("Motor 0: homed, position 400"));
+        assert_eq!(rig.true_position(), 400);
+    }
+
+    #[test]
+    fn release_leaves_a_motor_that_will_not_home() {
+        let mut rig = rig(3000);
+        rig.board.lock().unwrap().get_mut(&1).unwrap().stallguard_broken = true;
+        let text = rig.say("release");
+        assert!(text.contains("Motor 0: NEVER STALLED") && text.contains("Not released"), "{text}");
+        assert!(text.contains("Motor 1: released"), "{text}");
+        assert!(rig.true_position() < 9000, "{}", rig.true_position());
     }
 
     #[test]
