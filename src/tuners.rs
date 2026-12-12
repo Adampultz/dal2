@@ -107,6 +107,11 @@ pub struct Tuners<M: MoveRunner = MotorController> {
     escape_steps: u32,
     tolerance_steps: u32,
     stallguard_off_steps: u32,
+    // After homing jammed: microsteps from the stop it found, counted since then
+    jam_guesses: Vec<Option<i64>>,
+    // The position is such a count, never checked against the stop
+    guessed: Vec<bool>,
+    jam_back_off_steps: u32,
 }
 
 /// Where a string is in its one homing sequence. `moved` is how far it has got from the stop,
@@ -155,6 +160,9 @@ impl<M: MoveRunner> Tuners<M> {
             escape_steps: config.home_escape_steps,
             tolerance_steps: config.home_tolerance_steps,
             stallguard_off_steps: stallguard_off_steps(config.speed, config.acceleration),
+            jam_guesses: vec![None; num_strings],
+            guessed: vec![false; num_strings],
+            jam_back_off_steps: config.jam_back_off_steps,
         })
     }
 
@@ -175,6 +183,9 @@ impl<M: MoveRunner> Tuners<M> {
             escape_steps: self.escape_steps,
             tolerance_steps: self.tolerance_steps,
             stallguard_off_steps: self.stallguard_off_steps,
+            jam_guesses: self.jam_guesses.clone(),
+            guessed: self.guessed.clone(),
+            jam_back_off_steps: self.jam_back_off_steps,
         }
     }
 
@@ -186,6 +197,8 @@ impl<M: MoveRunner> Tuners<M> {
             self.faulted[*string] = fork.faulted[*string];
             self.home_details[*string] = fork.home_details[*string];
             self.lost_travel[*string] = fork.lost_travel[*string];
+            self.jam_guesses[*string] = fork.jam_guesses[*string];
+            self.guessed[*string] = fork.guessed[*string];
         }
     }
 
@@ -202,10 +215,13 @@ impl<M: MoveRunner> Tuners<M> {
         let mut outcomes: HashMap<usize, HomeOutcome> = HashMap::new();
         let mut running: HashMap<u64, (usize, HomeLeg)> = HashMap::new();
         for string in strings {
-            self.last_known[*string] = self.positions[*string];
+            // A guessed position may be short of the real one, so the search covers the whole travel
+            self.last_known[*string] = self.positions[*string].filter(|_| !self.guessed[*string]);
             self.home_details[*string] = HomeDetail { expected: self.position(*string), ..Default::default() };
             self.positions[*string] = None;
             self.lost_travel[*string] = 0;
+            self.jam_guesses[*string] = None;
+            self.guessed[*string] = false;
         }
         for string in strings {
             let requested = self.cw_move(*string, self.home_reach(*string), true);
@@ -265,7 +281,14 @@ impl<M: MoveRunner> Tuners<M> {
             (HomeLeg::Leave { outcome, moved, retried: false }, MoveOutcome::Stalled) => {
                 Ok(HomeLeg::Leave { outcome, moved: moved + distance, retried: true })
             }
-            (HomeLeg::Away { .. } | HomeLeg::Leave { .. }, MoveOutcome::Stalled) => Err(HomeOutcome::Jammed),
+            // Both legs set off from the stop, so if it was found, the steps counted since then
+            // say roughly where the string is
+            (HomeLeg::Away { moved, .. } | HomeLeg::Leave { moved, .. }, MoveOutcome::Stalled) => {
+                if self.home_details[result.motor].first_stall.is_some() {
+                    self.jam_guesses[result.motor] = Some(moved + distance);
+                }
+                Err(HomeOutcome::Jammed)
+            }
             (HomeLeg::Away { moved, .. }, MoveOutcome::Completed) => Ok(HomeLeg::Check { moved_away: moved + distance }),
             (HomeLeg::Check { moved_away }, MoveOutcome::Stalled) => {
                 self.home_details[result.motor].check_stall = Some(distance as f32 / MICROSTEPS_PER_FULL_STEP as f32);
@@ -363,6 +386,47 @@ impl<M: MoveRunner> Tuners<M> {
                 limited: limited[request.string],
             }
         }).collect())
+    }
+
+    /// Backs strings whose homing jammed `jam_back_off_steps` away from the stop, short of the
+    /// soft limit, with StallGuard on to notice if they jam again. The steps counted are added to
+    /// where homing left them. Returns how each move ended. A string without a count to go on
+    /// doesn't move and isn't listed.
+    pub fn back_off_jammed(&mut self, strings: &[usize]) -> Result<Vec<(usize, MoveOutcome)>> {
+        let mut moves = Vec::with_capacity(strings.len());
+        for string in strings {
+            let Some(guess) = self.jam_guesses[*string] else { continue };
+            let (_, highest) = self.soft_limits(*string);
+            let room = ((highest - guess).max(0) / MICROSTEPS_PER_FULL_STEP) as u32;
+            let full_steps = self.jam_back_off_steps.min(room);
+            if full_steps > 0 {
+                moves.push(MotorMove { motor: *string, direction: Direction::Ccw, full_steps, stallguard: true, spaced: true, keep_slot: false });
+            }
+        }
+        let mut outcomes = Vec::with_capacity(moves.len());
+        for result in self.controller.run_moves(&moves)? {
+            match (result.outcome, result.microsteps) {
+                // The firmware counts CW as positive, and CW is towards the stop
+                (MoveOutcome::Completed | MoveOutcome::Stalled | MoveOutcome::TimedOut, Some(microsteps)) => {
+                    self.jam_guesses[result.motor] = self.jam_guesses[result.motor].map(|guess| guess - microsteps);
+                }
+                _ => self.jam_guesses[result.motor] = None,
+            }
+            outcomes.push((result.motor, result.outcome));
+        }
+        Ok(outcomes)
+    }
+
+    /// Takes a jammed string's counted position as its position, so it moves like a homed one.
+    /// It was never checked against the stop, so the next `home` searches the whole travel.
+    /// Returns false if there's no count to go on.
+    pub fn trust_jam_guess(&mut self, string: usize) -> bool {
+        let Some(guess) = self.jam_guesses[string] else { return false };
+        self.positions[string] = Some(guess);
+        self.faulted[string] = false;
+        self.guessed[string] = true;
+        self.lost_travel[string] = 0;
+        true
     }
 
     pub fn home_detail(&self, string: usize) -> HomeDetail {
@@ -557,12 +621,15 @@ impl<M: MoveRunner> Tuners<M> {
 
     // How far to run towards the stop, in full steps. With a known position it only goes a
     // little past where the stop should be, which limits the grinding if StallGuard misses it.
+    // A forced move, like 'release', can take a motor past its travel, and then it has that
+    // much further to come back.
     fn home_reach(&self, string: usize) -> u32 {
         let full_range = self.motor_range[string] + self.tolerance_steps;
         match self.last_known[string] {
             Some(position) => {
-                let expected = (position / MICROSTEPS_PER_FULL_STEP) as u32;
-                (expected + self.escape_steps + 2 * self.tolerance_steps).min(full_range)
+                let expected = (position.max(0) / MICROSTEPS_PER_FULL_STEP) as u32;
+                let reach = expected + self.escape_steps + 2 * self.tolerance_steps;
+                if expected <= self.motor_range[string] { reach.min(full_range) } else { reach }
             }
             None => full_range,
         }
@@ -778,6 +845,25 @@ pub(crate) mod tests {
             assert!(results.iter().all(|r| r.outcome == HomeOutcome::Homed), "{results:?}");
             rig
         }
+    }
+
+    #[test]
+    fn a_counted_position_after_a_jam_is_used_but_the_next_homing_searches_everywhere() {
+        // Finds the stop, then leaving it stalls twice, 550 steps out
+        let mut rig = Rig::new([3000, 1000]);
+        rig.change(1, |t| t.false_stalls = vec![3050, 300, 250]);
+        assert_eq!(rig.tuners.home(&[0]).unwrap()[0].outcome, HomeOutcome::Jammed);
+        assert_eq!(rig.tuners.back_off_jammed(&[0, 2]).unwrap(), vec![(0, MoveOutcome::Completed)], "string 2 has no count");
+        assert!(rig.tuners.trust_jam_guess(0));
+        assert!(!rig.tuners.trust_jam_guess(2));
+        assert_eq!(rig.tuners.position(0), Some(2550.0));
+        assert_eq!(rig.sim(1).true_position, 2550);
+
+        assert_eq!(rig.tuners.home(&[0]).unwrap()[0].outcome, HomeOutcome::Homed);
+        let homing_reach = rig.sim(1).moves.iter().rev().find(|(is_cw, steps, _)| *is_cw && *steps > 2000).unwrap().1;
+        assert_eq!(homing_reach, 8500 + 150, "the whole travel, not just past the counted position");
+        // Homing clears the count
+        assert!(!rig.tuners.trust_jam_guess(0));
     }
 
     #[test]
