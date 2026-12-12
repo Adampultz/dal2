@@ -1,7 +1,7 @@
 use candle_core::{Device, Tensor};
 use crate::{env::EnvHandler, logger::MainLog, nn::{PolicyNet, ValueNet}};
 use crate::logger::{EpisodeLogger, target_distance_text};
-
+use crate::strings::StopRequested;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -26,6 +26,7 @@ pub struct RolloutBuffer {
     dones: Vec<(bool, bool)>,
     latest_obs: Vec<f32>,
     rollout_counter: usize,
+    count_completed: usize,
     obs_dim: usize,
     action_dim: usize,
     device: Device,
@@ -61,7 +62,7 @@ impl RolloutBuffer{
         let rewards = vec![0.0_f32; rollout_steps];
         let values = vec![0.0_f32; rollout_steps + 1];
         let final_values = vec![0.0_f32; rollout_steps];
-        let dones = vec![(false, false); rollout_steps];
+        let dones = vec![(false, false); rollout_steps]; // terminated, truncated
         let latest_obs= vec![0.0_f32; obs_dim];
         let rollout_counter = 0_usize;
         let episode_counter = 0_usize;
@@ -78,6 +79,7 @@ impl RolloutBuffer{
             final_values,
             dones,
             rollout_counter,
+            count_completed: 0,
             obs_dim,
             latest_obs,
             action_dim,
@@ -100,6 +102,7 @@ impl RolloutBuffer{
 
     // Iterate over each step to collect experience for updates
     pub fn collect(&mut self, env: &mut EnvHandler, policy: &PolicyNet, value_net: &ValueNet, num_steps: usize, logger: &mut MainLog) -> anyhow::Result<()>{
+        self.count_completed = 0;
         // If this is the very first training step
         if self.rollout_counter == 0 {
             self.latest_obs = env.reset()?.to_vec();
@@ -133,7 +136,11 @@ impl RolloutBuffer{
             self.log_probs[i] = policy_log_probs_scal;
             self.values[i] = value_estimate_scal;
             // Take a step using the actors action, returns a new state, reward of the action, and dones
-            let (next_obs, reward, action_overshoot, margin_overshoot, done) = env.step(&policy_action_tanh_vec, &gate_vec)?;
+            let (next_obs, reward, action_overshoot, margin_overshoot, done) = match env.step(&policy_action_tanh_vec, &gate_vec) {
+                Ok(result) => result,
+                Err(error) if error.is::<StopRequested>() => break,
+                Err(error) => return Err(error),
+            };
             let next_obs = next_obs.to_vec();
             self.episode_reward_sum += reward;
             self.episode_steps += 1;
@@ -143,6 +150,10 @@ impl RolloutBuffer{
             }
             self.action_overshoot_sum += action_overshoot;
             self.margin_overshoot_sum += margin_overshoot;
+            // Stored before a possible reset, so a stop during the reset keeps this finished step
+            self.dones[i] = done;
+            self.rewards[i] = reward;
+            self.count_completed = i + 1;
 
             self.latest_obs = if done.0 || done.1 {
                 let final_observation = Tensor::from_vec(next_obs.to_vec(), (1, self.obs_dim), &self.device)?;
@@ -182,19 +193,35 @@ impl RolloutBuffer{
                 // println!("Instrument end amplitudes: {:?}", episode_logger.end_amps);
 
                 self.episode_counter += 1;
-                let obs = env.reset()?.to_vec();
+                let _log = logger.log_episode(episode_logger)?;
+                let obs = match env.reset() {
+                    Ok(obs) => obs.to_vec(),
+                    Err(error) if error.is::<StopRequested>() => break,
+                    Err(error) => return Err(error),
+                };
+                self.report_reset(env, logger)?;
                 self.start_freqs = env.instrument.get_frequencies().to_vec().clone();
                 self.start_amps = env.instrument.get_amplitudes().to_vec().clone();
-                let _log = logger.log_episode(episode_logger)?;
-                self.report_reset(env, logger)?;
                 self.episode_started = std::time::Instant::now();
                 obs
-                } else {
-                    self.final_values[i] = 0.0;
-                    next_obs
-                };
-            self.dones[i] = done;
-            self.rewards[i] = reward;
+            } else {
+                self.final_values[i] = 0.0;
+                next_obs
+            };
+        }
+
+        if self.count_completed < num_steps {
+            if self.count_completed == 0 {
+                return Ok(())
+            } else if self.dones[self.count_completed - 1].0 == false && self.dones[self.count_completed - 1].1 == false {
+                self.dones[self.count_completed - 1].1 = true;
+                let observation_tens = Tensor::from_vec(self.latest_obs.to_vec(), (1, self.obs_dim), &self.device)?;
+                let bootstrap_tens = value_net.forward(&observation_tens)?;
+                let bootstrap_scal = bootstrap_tens.reshape(())?.to_scalar::<f32>()?;
+                self.final_values[self.count_completed - 1] = bootstrap_scal;
+                self.episode_counter += 1;
+            }
+            return Ok(())
         }
 
         let observation_tens = Tensor::from_vec(self.latest_obs.to_vec(), (1, self.obs_dim), &self.device)?;
